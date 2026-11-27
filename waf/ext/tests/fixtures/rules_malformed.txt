@@ -1,0 +1,10 @@
+# malformed rules fixture: only the last two lines are valid
+this is not a rule at all
+|high|param|noid
+PILLAR-NOSEV||param|noseverity
+PILLAR-NOPATTERN|high|param
+PILLAR-BADPATTERN|high|param|[unclosed
+# a comment line
+
+PILLAR-TEST-GOOD|high|param|goodmarker
+PILLAR-TEST-OTHER|medium|param|othermarker

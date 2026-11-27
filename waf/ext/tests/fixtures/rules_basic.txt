@@ -1,0 +1,4 @@
+# basic rule fixture
+PILLAR-SQLI-UNION|high|param,ua|(?i)union\s+(all\s+)?select
+PILLAR-XSS-SCRIPT|high|param,ua|(?i)<script\b
+PILLAR-TRAVERSAL-DOTDOT|high|param|\.\.[/\\]

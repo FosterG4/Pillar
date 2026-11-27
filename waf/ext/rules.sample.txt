@@ -1,0 +1,36 @@
+# Pillar WAF rules - line format for the C extension (pillar_waf.so)
+#
+# Format (one rule per line):
+#   id|severity|sources|pattern
+#
+#   id       rule identifier, returned in hits as "rule_id"
+#   severity low | medium | high   (only "high" can block, and only in block mode)
+#   sources  comma list of: param, ua
+#            param = request parameters ($_GET/$_POST/$_COOKIE values)
+#            ua    = user agent (inspect with source "ua")
+#   pattern  PCRE2 pattern, extends to end of line (may contain '|').
+#            Use inline "(?i)" for case-insensitive matching.
+#
+# Lines starting with '#' and blank lines are ignored.
+# Malformed lines and patterns that fail to compile are skipped (fail-open).
+
+PILLAR-SQLI-UNION|high|param,ua|(?i)union\s+(all\s+)?select
+PILLAR-SQLI-TIME|high|param,ua|(?i)\b(sleep|benchmark)\s*\(|(?i)waitfor\s+delay
+PILLAR-SQLI-SCHEMA|high|param,ua|(?i)information_schema
+PILLAR-SQLI-LOADFILE|high|param,ua|(?i)load_file\s*\(
+PILLAR-SQLI-OUTFILE|high|param,ua|(?i)into\s+(out|dump)file
+PILLAR-SQLI-TAUTOLOGY|high|param,ua|(?i)'\s*(or|and)\s*'[^']*'\s*=\s*'|\b(or|and)\s+1\s*=\s*1\b
+PILLAR-XSS-SCRIPT|high|param,ua|(?i)<script\b
+PILLAR-XSS-JSURI|high|param,ua|(?i)javascript\s*:
+PILLAR-XSS-EVENT|medium|param,ua|(?i)\bon(error|load|click|mouseover|focus|submit)\s*=
+PILLAR-XSS-COOKIE|high|param,ua|(?i)document\.cookie
+PILLAR-XSS-EVAL|high|param,ua|(?i)\beval\s*\(
+PILLAR-TRAVERSAL-DOTDOT|high|param|\.\.[/\\]
+PILLAR-TRAVERSAL-ENCODED|high|param|(?i)%2e%2e(%2f|%5c|/|\\)
+PILLAR-PHP-TAG|high|param,ua|(?i)<\?(php|=)
+PILLAR-PHP-BASE64|high|param,ua|(?i)base64_decode\s*\(
+PILLAR-PHP-SHELL|high|param,ua|(?i)\b(system|passthru|shell_exec|exec)\s*\(
+PILLAR-PHP-PREGE|high|param,ua|(?i)preg_replace\s*\(\s*['"][^'"]*/e['"]
+PILLAR-ADMIN-WPPROBE|medium|ua|(?i)(wp-login|xmlrpc)\.php
+PILLAR-ADMIN-USERINSERT|high|param|(?i)roles?\s*(\[\s*\])?\s*=\s*administrator\b
+PILLAR-REDIRECT-META|medium|param|(?i)<meta[^>]*http-equiv\s*=\s*['"]?refresh

@@ -1,0 +1,3 @@
+# source gating fixture
+PILLAR-TEST-PARAM|high|param|parammarker
+PILLAR-TEST-UA|medium|ua|uamarker

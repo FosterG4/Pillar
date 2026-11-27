@@ -1,0 +1,99 @@
+"""Configuration and secrets handling.
+
+Secrets (intel API keys) are loaded from the environment or a .env file and are
+redacted from any string rendering of the config object.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+Mode = Literal["detect-only", "active"]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="PILLAR_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- Intel credentials ---
+    malwarebazaar_auth_key: SecretStr = SecretStr("")
+    otx_api_key: SecretStr = SecretStr("")
+
+    # --- Paths ---
+    state_dir: Path = Path.home() / ".pillar"
+    quarantine_dir: Path | None = None
+    db_path: Path | None = None
+
+    # --- Intel sync cadence ---
+    mb_recent_interval_minutes: int = Field(default=15, ge=5)
+    mb_full_interval_hours: int = Field(default=24, ge=1)
+    otx_interval_minutes: int = Field(default=60, ge=10)
+
+    # --- Additional abuse.ch feeds ---
+    yaraify_enabled: bool = True
+    yaraify_interval_minutes: int = Field(default=60, ge=5)
+    urlhaus_enabled: bool = True
+    urlhaus_interval_minutes: int = Field(default=15, ge=5)
+    mb_batches_enabled: bool = False
+    mb_batches_kind: Literal["hourly", "daily"] = "hourly"
+
+    # --- YARA ---
+    yara_rules_dir: Path | None = None
+
+    # --- Scanner ---
+    max_file_size_mb: int = Field(default=20, ge=1)
+    heuristics_enabled: bool = True
+
+    # --- Policy ---
+    mode: Mode = "detect-only"
+
+    # --- REST API ---
+    api_token: SecretStr = SecretStr("")
+    api_host: str = "127.0.0.1"
+    api_port: int = 8410
+
+    @property
+    def resolved_quarantine_dir(self) -> Path:
+        return self.quarantine_dir or (self.state_dir / "quarantine")
+
+    @property
+    def resolved_db_path(self) -> Path:
+        return self.db_path or (self.state_dir / "pillar.db")
+
+    @property
+    def resolved_yara_rules_dir(self) -> Path:
+        return self.yara_rules_dir or (self.state_dir / "yara-rules")
+
+    @property
+    def resolved_feeds_dir(self) -> Path:
+        return self.state_dir / "feeds"
+
+    def ensure_dirs(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.resolved_quarantine_dir.mkdir(parents=True, exist_ok=True)
+
+
+def load_settings() -> Settings:
+    """Load settings; PILLAR_ENV_FILE overrides the default .env location."""
+    env_file = os.environ.get("PILLAR_ENV_FILE")
+    if env_file and Path(env_file).is_file():
+        return Settings(_env_file=env_file)  # type: ignore[call-arg]
+    return Settings()
+
+
+def redact(value: str, keep: int = 4) -> str:
+    """Redact a secret for safe display/logging."""
+    if not value:
+        return "<unset>"
+    if len(value) <= keep:
+        return "<redacted>"
+    return f"{value[:keep]}…<redacted>"

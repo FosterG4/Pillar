@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<package packagerversion="1.10.13" version="2.0"
+         xmlns="http://pear.php.net/dtd/package-2.0"
+         xmlns:tasks="http://pear.php.net/dtd/tasks-1.0">
+  <name>pillar_waf</name>
+  <channel>pecl.php.net</channel>
+  <summary>Pillar WAF in-process WAF/RASP accelerator</summary>
+  <description>
+    High-performance in-process request inspector for the Pillar WAF platform.
+    Loads PCRE2 rules from a line-based rules file and exposes
+    pillar_waf_inspect() / pillar_waf_should_block() / pillar_waf_block() /
+    pillar_waf_reload() so the pure-PHP sensor can use the C fast path when
+    the extension is present. Fail-open by design.
+  </description>
+  <lead>
+    <name>Pillar</name>
+    <user>pillar</user>
+    <email>pillar@example.invalid</email>
+    <active>yes</active>
+  </lead>
+  <date>2026-11-27</date>
+  <version>
+    <release>0.1.0</release>
+    <api>0.1.0</api>
+  </version>
+  <stability>
+    <release>alpha</release>
+    <api>alpha</api>
+  </stability>
+  <license uri="https://opensource.org/licenses/MIT">MIT</license>
+  <notes>Initial Phase 4B release.</notes>
+  <contents>
+    <dir name="/">
+      <file name="pillar_waf.c" role="src" />
+      <file name="php_pillar_waf.h" role="src" />
+      <file name="config.m4" role="src" />
+      <file name="rules.sample.txt" role="data" />
+      <file name="README.md" role="doc" />
+      <file name="benchmark.php" role="doc" />
+      <file name="tests/001_load.phpt" role="test" />
+      <file name="tests/002_inspect_hit.phpt" role="test" />
+      <file name="tests/003_inspect_clean.phpt" role="test" />
+      <file name="tests/004_should_block.phpt" role="test" />
+      <file name="tests/005_reload.phpt" role="test" />
+      <file name="tests/006_evidence_cap.phpt" role="test" />
+      <file name="tests/007_weird_input.phpt" role="test" />
+      <file name="tests/008_block_403.phpt" role="test" />
+      <file name="tests/009_sources.phpt" role="test" />
+      <file name="tests/010_malformed_rules.phpt" role="test" />
+    </dir>
+  </contents>
+  <dependencies>
+    <required>
+      <php>
+        <min>8.1.0</min>
+      </php>
+      <pearinstaller>
+        <min>1.10.0</min>
+      </pearinstaller>
+    </required>
+  </dependencies>
+  <providesextension>pillar_waf</providesextension>
+  <extsrcrelease />
+</package>
