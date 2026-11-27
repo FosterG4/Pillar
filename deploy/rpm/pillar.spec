@@ -51,8 +51,6 @@ install -d %{buildroot}%{_prefix}/lib/pillar/deploy/config
 install -m 0644 deploy/config/pillar.env.example \
     %{buildroot}%{_prefix}/lib/pillar/deploy/config/pillar.env.example
 
-# Watcher runner.
-install -m 0755 deploy/bin/pillar-watch-runner %{buildroot}%{_prefix}/lib/pillar/bin/pillar-watch-runner
 
 # systemd units.
 install -m 0644 deploy/systemd/pillar-intel.service %{buildroot}%{_unitdir}/
@@ -121,7 +119,6 @@ exit 0
 %{_prefix}/lib/pillar/pyproject.toml
 %{_prefix}/lib/pillar/README.md
 %{_prefix}/lib/pillar/pillar
-%attr(0755,root,root) %{_prefix}/lib/pillar/bin/pillar-watch-runner
 %attr(0644,root,root) %{_prefix}/lib/pillar/deploy/config/pillar.env.example
 
 %attr(0644,root,root) %{_unitdir}/pillar-intel.service

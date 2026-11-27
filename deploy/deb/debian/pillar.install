@@ -24,7 +24,6 @@ deploy/logrotate/pillar               etc/logrotate.d/
 deploy/tmpfiles/pillar.conf           usr/lib/tmpfiles.d/
 
 deploy/config/pillar.env.example      usr/share/pillar/
-deploy/bin/pillar-watch-runner        opt/pillar/bin/
 
 pillar                                usr/share/pillar/src/
 pyproject.toml                        usr/share/pillar/src/

@@ -1,0 +1,3 @@
+# Synthetic .htaccess hijack for the Pillar integration fixture tree.
+# Matches the HTACCESS_PREPEND heuristic (auto_prepend_file hijack).
+php_value auto_prepend_file /home/dave/public_html/dropper.php

@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     ml_baseline_block: float = Field(default=0.95, ge=0.0, le=1.0)
     ml_baseline_log: float = Field(default=0.75, ge=0.0, le=1.0)
     ml_require_agreement: bool = False
+    #: Learn per-site baselines from live traffic. Only allowed requests are
+    #: sampled, so the baseline never learns from an attack.
+    ml_learn_enabled: bool = False
+    ml_learn_sample_rate: float = Field(default=0.1, ge=0.0, le=1.0)
+    ml_learn_flush_seconds: int = Field(default=60, ge=5, le=3600)
 
     # --- Scanner ---
     max_file_size_mb: int = Field(default=20, ge=1)

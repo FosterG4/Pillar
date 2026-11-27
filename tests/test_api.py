@@ -281,6 +281,45 @@ class TestWafObserve:
         assert resp.status_code == 422
 
 
+class TestLiveLearning:
+    def test_allowed_request_is_learned(self, settings: Settings) -> None:
+        """With learning on, an allowed request feeds the site baseline."""
+        settings.ml_learn_enabled = True
+        settings.ml_learn_sample_rate = 1.0
+        app = create_app(settings)
+        with TestClient(app) as c:
+            assert c.app.state.pillar.learner is not None  # type: ignore[union-attr]
+            resp = c.post(
+                "/waf/inspect",
+                json={"params": {"q": "blue shoes"}, "site": "shop.example.com"},
+                headers=auth(),
+            )
+            assert resp.json()["action"] == "allow"
+            learner = c.app.state.pillar.learner  # type: ignore[union-attr]
+            assert learner.stats.observed >= 1  # type: ignore[attr-defined]
+
+    def test_blocked_request_is_not_learned(self, settings: Settings) -> None:
+        """A blocked request must never train the baseline."""
+        settings.ml_learn_enabled = True
+        settings.ml_learn_sample_rate = 1.0
+        app = create_app(settings)
+        with TestClient(app) as c:
+            resp = c.post(
+                "/waf/inspect",
+                json={
+                    "params": {"q": "1' UNION SELECT username, password FROM users-- -"},
+                    "site": "shop.example.com",
+                },
+                headers=auth(),
+            )
+            assert resp.json()["action"] == "block"
+            learner = c.app.state.pillar.learner  # type: ignore[union-attr]
+            assert learner.stats.observed == 0  # type: ignore[attr-defined]
+
+    def test_learning_disabled_by_default(self, client: TestClient) -> None:
+        assert client.app.state.pillar.learner is None  # type: ignore[union-attr]
+
+
 class TestStatusAndIntel:
     def test_status_shape(self, client: TestClient) -> None:
         body = client.get("/status", headers=auth()).json()

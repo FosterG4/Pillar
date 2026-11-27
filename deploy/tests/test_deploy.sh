@@ -168,15 +168,14 @@ else
     fail "pillar-api.service does not bind 127.0.0.1"
 fi
 
-# The watcher ExecStart must reference a file that actually exists.
+# The watcher ExecStart must reference a command that actually exists.
 WATCH_EXEC=$(sed -n 's/^ExecStart=//p' "$DEPLOY_DIR/systemd/pillar-watch.service")
 case "$WATCH_EXEC" in
+    *"pillar watch"*)
+        pass "watcher ExecStart uses the 'pillar watch' CLI command"
+        ;;
     *pillar-watch-runner)
-        if [ -f "$DEPLOY_DIR/bin/pillar-watch-runner" ]; then
-            pass "watcher ExecStart target exists: deploy/bin/pillar-watch-runner"
-        else
-            fail "watcher ExecStart references missing deploy/bin/pillar-watch-runner"
-        fi
+        fail "watcher ExecStart still references the retired runner shim"
         ;;
     *)
         pass "watcher ExecStart: $WATCH_EXEC"
@@ -417,44 +416,37 @@ if [ -f "$INST" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-section "watcher runner"
+section "watcher CLI command"
 # ---------------------------------------------------------------------------
-RUNNER="$DEPLOY_DIR/bin/pillar-watch-runner"
-if [ -f "$RUNNER" ]; then
-    pass "bin/pillar-watch-runner exists"
-    if head -n 1 "$RUNNER" | grep -q '^#!.*python'; then
-        pass "runner has a python shebang"
+# The watcher is driven by `pillar watch`. Verify the command exists and that
+# it marshals events to the main thread (SQLite connections are thread-bound).
+CLI_PY="$DEPLOY_DIR/../pillar/cli.py"
+if [ -f "$CLI_PY" ]; then
+    pass "pillar/cli.py exists"
+    if grep -q '^def watch(' "$CLI_PY"; then
+        pass "cli.py defines the watch command"
     else
-        fail "runner missing a python shebang"
+        fail "cli.py has no watch command"
     fi
-    # The runner must not scan on the watcher's callback thread: SQLite
-    # connections are thread-bound, so it has to hand paths to the main thread.
-    if grep -q 'queue.Queue' "$RUNNER" && grep -q 'pending.put' "$RUNNER"; then
-        pass "runner marshals events to the main thread (thread-safe SQLite)"
+    if grep -q 'queue.Queue' "$CLI_PY" && grep -q 'pending.put' "$CLI_PY"; then
+        pass "watch marshals events to the main thread (thread-safe SQLite)"
     else
-        fail "runner scans on the callback thread (SQLite will raise ProgrammingError)"
+        fail "watch scans on the callback thread (SQLite will raise ProgrammingError)"
     fi
-    PY_BIN=
-    for cand in python3 python; do
-        # The Windows Store ships a `python3` stub that exists but cannot run;
-        # probe for a working interpreter instead of trusting `command -v`.
-        if command -v "$cand" >/dev/null 2>&1 \
-           && "$cand" -c 'import ast' >/dev/null 2>&1; then
-            PY_BIN=$cand
-            break
-        fi
-    done
-    if [ -n "$PY_BIN" ]; then
-        if "$PY_BIN" -c "import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read())" "$RUNNER" 2>/dev/null; then
-            pass "runner parses as valid Python ($PY_BIN)"
-        else
-            fail "runner has a Python syntax error"
-        fi
+    if grep -q 'signal.SIGTERM' "$CLI_PY"; then
+        pass "watch handles SIGTERM for clean systemd shutdown"
     else
-        skip "no working python3 on PATH; runner syntax check skipped"
+        fail "watch does not handle SIGTERM"
     fi
 else
-    fail "bin/pillar-watch-runner missing"
+    fail "pillar/cli.py missing"
+fi
+
+# The retired runner shim must be gone.
+if [ -f "$DEPLOY_DIR/bin/pillar-watch-runner" ]; then
+    fail "deploy/bin/pillar-watch-runner still present (retired in favour of 'pillar watch')"
+else
+    pass "retired runner shim removed"
 fi
 
 # ---------------------------------------------------------------------------

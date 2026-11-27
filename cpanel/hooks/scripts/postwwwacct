@@ -1,0 +1,75 @@
+#!/usr/local/cpanel/3rdparty/bin/perl
+#
+# Pillar hook: postwwwacct -- an account has just been created.
+#
+# Registers the account's document roots with the Pillar agent so the
+# real-time watcher picks them up immediately instead of waiting for the next
+# full scan.
+#
+# This script MUST exit 0.  cPanel treats a non-zero exit from a post* hook as
+# a failed operation, and a Pillar outage must never stop a customer from
+# being provisioned.
+
+use strict;
+use warnings;
+
+use FindBin ();
+use lib '/usr/local/cpanel/3rdparty/pillar/lib';
+use lib $FindBin::Bin . '/../lib';    # repo layout, for testing
+
+my $EVENT = 'postwwwacct';
+
+sub _log {
+    my ( $level, $message ) = @_;
+    if ( defined &PillarHooks::logmsg ) {
+        eval { PillarHooks::logmsg( $level, $message ); 1 } or do {
+            print STDERR "pillar-hooks[$level]: $message\n";
+        };
+        return;
+    }
+    print STDERR "pillar-hooks[$level]: $message\n";
+}
+
+sub _account_name {
+    my $user = $ARGV[0];
+    $user = $ENV{REMOTE_USER} unless defined $user && length $user;
+    return undef unless defined $user && length $user;
+    $user =~ s/\A\s+//;
+    $user =~ s/\s+\z//;
+    return length $user ? $user : undef;
+}
+
+my $exit = eval {
+    my $loaded = eval { require PillarHooks; 1 };
+    if ( !$loaded ) {
+        my $err = $@ || 'unknown error';
+        $err =~ s/\s+\z//;
+        _log( 'error', "$EVENT: cannot load PillarHooks: $err" );
+        return 0;
+    }
+
+    my $user = _account_name();
+    if ( !defined $user ) {
+        _log( 'warning', "$EVENT: no account name in ARGV[0] or REMOTE_USER" );
+        return 0;
+    }
+
+    my ( $ok, $result ) = PillarHooks::register_account($user);
+    if ($ok) {
+        my $roots = ref $result eq 'HASH' && ref $result->{roots} eq 'ARRAY'
+            ? scalar @{ $result->{roots} }
+            : '?';
+        _log( 'info', "$EVENT: registered $user ($roots roots)" );
+    }
+    else {
+        _log( 'warning', "$EVENT: could not register $user: $result" );
+    }
+    return 0;
+};
+
+if ( my $err = $@ ) {
+    $err =~ s/\s+\z//;
+    _log( 'error', "$EVENT: unhandled error: $err" );
+}
+
+exit 0;

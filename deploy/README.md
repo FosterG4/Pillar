@@ -12,14 +12,12 @@ version `0.1.0`) with the CLI entry point `pillar = pillar.cli:app`.
 deploy/
 ├── install.sh                  one-line installer (POSIX sh, idempotent)
 ├── uninstall.sh                remover (--purge to drop config + state)
-├── bin/
-│   └── pillar-watch-runner     real-time watcher entry point (see below)
 ├── systemd/
 │   ├── pillar.target           groups the services
 │   ├── pillar-intel.service    oneshot: `pillar intel sync`
 │   ├── pillar-intel.timer      cadence for the above (15 min)
 │   ├── pillar-api.service      uvicorn on 127.0.0.1:8410
-│   └── pillar-watch.service    real-time file watcher
+│   └── pillar-watch.service    real-time file watcher (`pillar watch`)
 ├── tmpfiles/pillar.conf        /var/lib/pillar, /var/log/pillar, /etc/pillar
 ├── logrotate/pillar            /var/log/pillar/*.log
 ├── rpm/pillar.spec             RPM spec (noarch)
@@ -83,43 +81,44 @@ deleted by an upgrade.
 | `pillar-intel.service` | `/opt/pillar/venv/bin/pillar intel sync` | `Type=oneshot`. `pillar.intel.scheduler` has no `__main__`, so `python -m pillar.intel.scheduler` is not a valid entry point. `pillar intel sync` runs one pass of `IntelScheduler.sync_once()`, which already honours each feed's own minimum interval. |
 | `pillar-intel.timer` | — | `OnBootSec=5min`, `OnUnitActiveSec=15min`, `Persistent=true`. |
 | `pillar-api.service` | `/opt/pillar/venv/bin/uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410` | Loopback only: the cPanel/WHM plugins call it locally. Never bind `0.0.0.0`. |
-| `pillar-watch.service` | `/opt/pillar/venv/bin/python /opt/pillar/bin/pillar-watch-runner` | See the gap below. |
+| `pillar-watch.service` | `/opt/pillar/venv/bin/pillar watch --path /home` | Real-time scanning. `pillar watch` marshals watcher callbacks through a queue onto the main thread, because the SQLite handles behind `IntelCache`/`FindingsDB` are thread-bound. |
 
-### Known gap: the watcher has no CLI entry point
+### The watcher entry point
 
-`pillar/scanner/watcher.py` defines the `Watcher` class but has **no
-`if __name__ == "__main__"` block**, and `pillar/cli.py` has **no `watch`
-command** (its commands are `version`, `scan`, `intel sync|status`,
-`quarantine list|restore`, `remediate cron|processes|wordpress`,
-`waf inspect`, `waf ml status|train|baseline`). There is therefore no
-`pillar watch` to call.
+`pillar watch` drives `Watcher` → `Scanner` → `PolicyEngine`/`RemediationExecutor`
+and handles `SIGTERM` for a clean systemd shutdown.
 
-Rather than ship a unit that cannot start, `deploy/bin/pillar-watch-runner`
-is a small, real entry point that wires `Watcher` → `Scanner` →
-`PolicyEngine`/`RemediationExecutor` and handles `SIGTERM`. It is installed to
-`/opt/pillar/bin/pillar-watch-runner`.
-
-When a `pillar watch` command is added, change the unit to:
-
-```ini
-ExecStart=/opt/pillar/venv/bin/pillar watch
+```bash
+pillar watch --path /home --path /var/www --debounce 2.0 --mode detect-only
 ```
 
-and delete `deploy/bin/pillar-watch-runner`.
+`--path` is repeatable; it defaults to `/home` on POSIX. `--mode` overrides the
+configured policy for that run.
+
+**Threading note:** `Watcher` fires its callback on a background thread, but the
+SQLite connections are thread-bound. `pillar watch` therefore only enqueues the
+path in the callback and performs every scan on the main thread. Scanning on the
+callback thread raises `sqlite3.ProgrammingError`.
 
 Watcher configuration (from `/etc/pillar/pillar.env`):
 
 - `PILLAR_WATCH_PATHS` — colon-separated roots, default `/home`
 - `PILLAR_WATCH_DEBOUNCE_SECONDS` — per-file coalescing window, default `2.0`
 
-### Known gap: the REST API module does not exist yet
+### The REST API
 
-`pillar/api/` exists but is **empty** — there is no `pillar/api/app.py`, so
-`uvicorn pillar.api.app:app` fails on import. The unit is installed and
-hardened but `install.sh` keeps it out of `pillar.target` (via a
-`pillar.target.d/10-no-api.conf` drop-in) until `import pillar.api.app`
-succeeds. Re-run the installer after Phase 5 lands and it will enable the
-service automatically.
+`pillar/api/app.py` provides the FastAPI app. `install.sh` probes
+`import pillar.api.app` before enabling `pillar-api.service`; if the import
+fails (a partial install) it keeps the service out of `pillar.target` via a
+`pillar.target.d/10-no-api.conf` drop-in and re-enables it on the next run.
+
+The API **refuses to start without `PILLAR_API_TOKEN`**. Generate one with:
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+and put it in `/etc/pillar/pillar.env`.
 
 ## Hardening
 

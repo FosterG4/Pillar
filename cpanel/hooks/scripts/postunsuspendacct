@@ -1,0 +1,84 @@
+#!/usr/local/cpanel/3rdparty/bin/perl
+#
+# Pillar hook: postunsuspendacct -- an account has been unsuspended.
+#
+# Resumes watching.  If the account was never registered (for example it was
+# created while the agent was down), register it now rather than leaving it
+# unwatched.
+#
+# This script MUST exit 0.
+
+use strict;
+use warnings;
+
+use FindBin ();
+use lib '/usr/local/cpanel/3rdparty/pillar/lib';
+use lib $FindBin::Bin . '/../lib';    # repo layout, for testing
+
+my $EVENT = 'postunsuspendacct';
+
+sub _log {
+    my ( $level, $message ) = @_;
+    if ( defined &PillarHooks::logmsg ) {
+        eval { PillarHooks::logmsg( $level, $message ); 1 } or do {
+            print STDERR "pillar-hooks[$level]: $message\n";
+        };
+        return;
+    }
+    print STDERR "pillar-hooks[$level]: $message\n";
+}
+
+sub _account_name {
+    my $user = $ARGV[0];
+    $user = $ENV{REMOTE_USER} unless defined $user && length $user;
+    return undef unless defined $user && length $user;
+    $user =~ s/\A\s+//;
+    $user =~ s/\s+\z//;
+    return length $user ? $user : undef;
+}
+
+my $exit = eval {
+    my $loaded = eval { require PillarHooks; 1 };
+    if ( !$loaded ) {
+        my $err = $@ || 'unknown error';
+        $err =~ s/\s+\z//;
+        _log( 'error', "$EVENT: cannot load PillarHooks: $err" );
+        return 0;
+    }
+
+    my $user = _account_name();
+    if ( !defined $user ) {
+        _log( 'warning', "$EVENT: no account name in ARGV[0] or REMOTE_USER" );
+        return 0;
+    }
+
+    my ( $ok, $result ) = PillarHooks::unsuspend_account($user);
+    if ($ok) {
+        _log( 'info', "$EVENT: resumed watching for $user" );
+        return 0;
+    }
+
+    _log( 'warning', "$EVENT: could not unsuspend $user: $result" );
+
+    # The agent may simply not know this account (it was created while the
+    # agent was down, or its state was lost).  Registering is idempotent on
+    # the agent side, so this is a safe recovery path.
+    if ( !PillarHooks::is_registered($user) ) {
+        my ( $reg_ok, $reg_result ) = PillarHooks::register_account($user);
+        if ($reg_ok) {
+            _log( 'info', "$EVENT: registered $user as a recovery step" );
+        }
+        else {
+            _log( 'warning', "$EVENT: recovery register failed for $user: $reg_result" );
+        }
+    }
+
+    return 0;
+};
+
+if ( my $err = $@ ) {
+    $err =~ s/\s+\z//;
+    _log( 'error', "$EVENT: unhandled error: $err" );
+}
+
+exit 0;

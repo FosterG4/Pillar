@@ -96,6 +96,7 @@ class AppState:
     vault: QuarantineVault | None = None
     scanner: Scanner | None = None
     detector: Detector | None = None
+    learner: object | None = None  # BaselineLearner, typed loosely to avoid a cycle
     yara_available: bool = False
     ml_available: bool = False
 
@@ -147,6 +148,28 @@ def build_state(settings: Settings) -> AppState:
         state.ml_available = state.detector is not None
     except Exception:
         log.exception("failed to build the ML detector; /waf/inspect will degrade")
+
+    if settings.ml_learn_enabled:
+        try:
+            from pillar.waf.ml.baseline import BaselineStore
+            from pillar.waf.ml.learner import BaselineLearner
+
+            store = BaselineStore(settings.resolved_ml_baseline_dir)
+            store.load_all()
+            learner = BaselineLearner(
+                store,
+                sample_rate=settings.ml_learn_sample_rate,
+                flush_interval=float(settings.ml_learn_flush_seconds),
+            )
+            learner.start()
+            state.learner = learner
+            log.info(
+                "baseline learner started (sample_rate=%.2f, flush=%ds)",
+                settings.ml_learn_sample_rate,
+                settings.ml_learn_flush_seconds,
+            )
+        except Exception:
+            log.exception("failed to start the baseline learner; learning disabled")
 
     return state
 

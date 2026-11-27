@@ -9,6 +9,10 @@ sensor for runtime protection.
 > remediation, WAF, ML detection, REST API, cPanel/WHM plugins, packaging).
 > See `docs/` for the roadmap.
 
+**New here? Read [docs/how-it-works.md](docs/how-it-works.md)** — it explains
+what Pillar does, where its threat data comes from, and how every component fits
+together.
+
 ## Components
 
 | Component | Path | Status |

@@ -1,0 +1,90 @@
+#!/usr/local/cpanel/3rdparty/bin/perl
+#
+# Pillar hook: postmodifyacct -- an account has been modified.
+#
+# The only modification that matters to Pillar is a rename: the home directory
+# moves from /home/<old> to /home/<new>, so the old registration is dead and
+# the new path must be registered.  Every other modification (quota, theme,
+# contact address, ...) is ignored -- re-registering on every change would
+# generate pointless API traffic and churn inotify watches.
+#
+# How the old name is found: cPanel passes the previous account name in
+# $ENV{OLD_USER} for a rename.  That is the documented convention we rely on;
+# see README.md for the uncertainty around it.  When OLD_USER is absent or
+# equal to the new name, this hook does nothing.
+#
+# This script MUST exit 0.
+
+use strict;
+use warnings;
+
+use FindBin ();
+use lib '/usr/local/cpanel/3rdparty/pillar/lib';
+use lib $FindBin::Bin . '/../lib';    # repo layout, for testing
+
+my $EVENT = 'postmodifyacct';
+
+sub _log {
+    my ( $level, $message ) = @_;
+    if ( defined &PillarHooks::logmsg ) {
+        eval { PillarHooks::logmsg( $level, $message ); 1 } or do {
+            print STDERR "pillar-hooks[$level]: $message\n";
+        };
+        return;
+    }
+    print STDERR "pillar-hooks[$level]: $message\n";
+}
+
+sub _clean {
+    my ($value) = @_;
+    return undef unless defined $value && length $value;
+    $value =~ s/\A\s+//;
+    $value =~ s/\s+\z//;
+    return length $value ? $value : undef;
+}
+
+sub _account_name {
+    my $user = _clean( $ARGV[0] );
+    $user = _clean( $ENV{REMOTE_USER} ) unless defined $user;
+    return $user;
+}
+
+my $exit = eval {
+    my $loaded = eval { require PillarHooks; 1 };
+    if ( !$loaded ) {
+        my $err = $@ || 'unknown error';
+        $err =~ s/\s+\z//;
+        _log( 'error', "$EVENT: cannot load PillarHooks: $err" );
+        return 0;
+    }
+
+    my $new = _account_name();
+    if ( !defined $new ) {
+        _log( 'warning', "$EVENT: no account name in ARGV[0] or REMOTE_USER" );
+        return 0;
+    }
+
+    my $old = _clean( $ENV{OLD_USER} );
+    $old = _clean( $ENV{OLDUSER} ) unless defined $old;
+
+    if ( !defined $old || $old eq $new ) {
+        # Not a rename (or a rename we cannot see).  Nothing to do.
+        return 0;
+    }
+
+    my ( $ok, $result ) = PillarHooks::rename_account( $old, $new );
+    if ($ok) {
+        _log( 'info', "$EVENT: renamed $old -> $new" );
+    }
+    else {
+        _log( 'warning', "$EVENT: could not rename $old -> $new: $result" );
+    }
+    return 0;
+};
+
+if ( my $err = $@ ) {
+    $err =~ s/\s+\z//;
+    _log( 'error', "$EVENT: unhandled error: $err" );
+}
+
+exit 0;

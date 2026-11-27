@@ -314,3 +314,64 @@ class WafObserveResponse(BaseModel):
     observed: int = Field(description="Number of parameters fed into the baseline.")
     ready: bool = Field(description="Whether the baseline now holds enough samples to score.")
     observations: int = Field(description="Total observations recorded for the site.")
+
+
+# ---------------------------------------------------------------------------
+# Watch registration (cPanel Standardized Hooks)
+# ---------------------------------------------------------------------------
+
+
+class WatchRegisterRequest(BaseModel):
+    """Body of ``POST /watch/register``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user: str = Field(
+        min_length=1,
+        max_length=64,
+        description="cPanel account name.",
+        examples=["alice"],
+    )
+    roots: list[str] = Field(
+        default_factory=list,
+        description="Web roots to watch for this account.",
+        examples=[["/home/alice/public_html"]],
+    )
+
+
+class WatchUserRequest(BaseModel):
+    """Body of ``POST /watch/unregister``, ``/watch/suspend``, ``/watch/unsuspend``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user: str = Field(
+        min_length=1,
+        max_length=64,
+        description="cPanel account name.",
+        examples=["alice"],
+    )
+
+
+class WatchAccountModel(BaseModel):
+    """One registered account."""
+
+    user: str = Field(description="cPanel account name.")
+    roots: list[str] = Field(description="Web roots registered for this account.")
+    suspended: bool = Field(default=False, description="Whether the account is suspended.")
+    registered_at: int = Field(description="Unix timestamp of registration.")
+
+
+class WatchResponse(BaseModel):
+    """Result of a watch registration change."""
+
+    user: str = Field(description="Account the change applies to.")
+    roots: list[str] = Field(default_factory=list, description="Roots now registered.")
+    suspended: bool = Field(default=False, description="Whether the account is suspended.")
+    accounts: int = Field(description="Total registered accounts after the change.")
+
+
+class WatchListResponse(BaseModel):
+    """Result of ``GET /watch``."""
+
+    count: int = Field(description="Number of registered accounts.")
+    accounts: list[WatchAccountModel] = Field(description="Registered accounts.")

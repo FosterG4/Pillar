@@ -52,7 +52,13 @@ from pillar.api.schemas import (
     WafObserveRequest,
     WafObserveResponse,
     WafSignalModel,
+    WatchAccountModel,
+    WatchListResponse,
+    WatchRegisterRequest,
+    WatchResponse,
+    WatchUserRequest,
 )
+from pillar.api.watch_registry import WatchRegistry, WatchRegistryError
 from pillar.config import Settings, load_settings
 from pillar.logging_setup import get_logger, setup_logging
 
@@ -111,6 +117,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             state: AppState = app.state.pillar
+            learner = state.learner
+            if learner is not None:
+                try:
+                    learner.stop()  # type: ignore[attr-defined]
+                except Exception:
+                    log.exception("failed to stop the baseline learner")
             if state.cache is not None:
                 state.cache.close()
             if state.db is not None:
@@ -391,6 +403,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             WafSignalModel(kind=s.kind, name=s.name, score=round(s.score, 4), detail=s.detail)
             for s in sorted(detection.signals, key=lambda s: s.score, reverse=True)
         ]
+
+        # Learn from allowed traffic only: a blocked or logged request is
+        # exactly what the baseline must keep treating as anomalous.
+        learner = state.learner
+        if learner is not None and body.site and detection.action.value == "allow":
+            try:
+                learner.maybe_observe(body.site, dict(body.params), allowed=True)  # type: ignore[attr-defined]
+            except Exception:
+                log.exception("baseline learning failed; continuing")
+
         return WafInspectResponse(
             action=detection.action.value,
             score=round(detection.score, 4),
@@ -437,7 +459,109 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Supervised model metadata, thresholds and baseline sites."""
         return _ml_status(_state(request))
 
+    # --- watch registry (cPanel Standardized Hooks) ----------------------
+
+    @app.get(
+        "/watch",
+        response_model=WatchListResponse,
+        tags=["watch"],
+        dependencies=[Depends(require_token)],
+    )
+    async def get_watch(request: Request) -> WatchListResponse:
+        """Accounts the real-time watcher covers."""
+        registry = _registry(_state(request))
+        accounts = registry.accounts()
+        return WatchListResponse(
+            count=len(accounts),
+            accounts=[
+                WatchAccountModel(
+                    user=a.user,
+                    roots=list(a.roots),
+                    suspended=a.suspended,
+                    registered_at=a.registered_at,
+                )
+                for a in accounts
+            ],
+        )
+
+    @app.post(
+        "/watch/register",
+        response_model=WatchResponse,
+        tags=["watch"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_watch_register(
+        request: Request, body: WatchRegisterRequest
+    ) -> WatchResponse:
+        """Register an account's web roots. Called by the postwwwacct hook."""
+        registry = _registry(_state(request))
+        try:
+            account = registry.register(body.user, body.roots)
+        except WatchRegistryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return WatchResponse(
+            user=account.user,
+            roots=list(account.roots),
+            suspended=account.suspended,
+            accounts=len(registry),
+        )
+
+    @app.post(
+        "/watch/unregister",
+        response_model=WatchResponse,
+        tags=["watch"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_watch_unregister(
+        request: Request, body: WatchUserRequest
+    ) -> WatchResponse:
+        """Drop an account. Called by the prekillacct hook."""
+        registry = _registry(_state(request))
+        registry.unregister(body.user)
+        return WatchResponse(user=body.user, accounts=len(registry))
+
+    @app.post(
+        "/watch/suspend",
+        response_model=WatchResponse,
+        tags=["watch"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_watch_suspend(request: Request, body: WatchUserRequest) -> WatchResponse:
+        """Stop watching a suspended account's roots."""
+        registry = _registry(_state(request))
+        account = registry.set_suspended(body.user, True)
+        return WatchResponse(
+            user=account.user,
+            roots=list(account.roots),
+            suspended=True,
+            accounts=len(registry),
+        )
+
+    @app.post(
+        "/watch/unsuspend",
+        response_model=WatchResponse,
+        tags=["watch"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_watch_unsuspend(request: Request, body: WatchUserRequest) -> WatchResponse:
+        """Resume watching an unsuspended account's roots."""
+        registry = _registry(_state(request))
+        account = registry.set_suspended(body.user, False)
+        return WatchResponse(
+            user=account.user,
+            roots=list(account.roots),
+            suspended=False,
+            accounts=len(registry),
+        )
+
     return app
+
+
+def _registry(state: AppState) -> WatchRegistry:
+    """Return the watch registry, loading it on first use."""
+    registry = WatchRegistry(state.settings.state_dir / "watch" / "accounts.json")
+    registry.load()
+    return registry
 
 
 def _intel_payload(state: AppState) -> IntelResponse:

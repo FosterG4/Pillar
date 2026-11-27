@@ -247,6 +247,50 @@ reported and skipped rather than aborting the run.
 | `PILLAR_ML_BASELINE_BLOCK` | `0.95` | Baseline block threshold |
 | `PILLAR_ML_BASELINE_LOG` | `0.75` | Baseline log threshold |
 | `PILLAR_ML_REQUIRE_AGREEMENT` | `false` | Require both models to agree before an ML-only block |
+| `PILLAR_ML_LEARN_ENABLED` | `false` | Learn baselines from live traffic |
+| `PILLAR_ML_LEARN_SAMPLE_RATE` | `0.1` | Fraction of allowed requests to learn from |
+| `PILLAR_ML_LEARN_FLUSH_SECONDS` | `60` | How often accumulated observations are written |
+
+---
+
+## Learning from live traffic
+
+Assembling a benign corpus by hand is tedious, so the agent can learn from the
+requests it already inspects. Enable it with `PILLAR_ML_LEARN_ENABLED=true`.
+
+```python
+from pillar.waf.ml.baseline import BaselineStore
+from pillar.waf.ml.learner import BaselineLearner
+
+store = BaselineStore("/var/lib/pillar/ml/baselines")
+store.load_all()
+learner = BaselineLearner(store, sample_rate=0.1, flush_interval=60.0)
+learner.start()
+
+learner.maybe_observe("shop.example.com", {"q": "blue shoes"}, allowed=True)
+learner.stop()   # flushes anything pending
+```
+
+The learner is wired into `POST /waf/inspect`: when a request is **allowed** and
+the site id is present, it is sampled and folded into that site's baseline.
+
+Design rules, each of which matters:
+
+- **Never learn from an attack.** Only `action == "allow"` requests are
+  observed. A blocked or logged request is exactly the traffic the baseline must
+  keep treating as anomalous — learning from it would teach the model that
+  attacks are normal.
+- **Sampling, not every request.** Observing everything makes the baseline chase
+  its own tail and adds disk I/O to the request path. Default 10%.
+- **Batched writes.** Observations accumulate in memory and flush on a timer, so
+  a busy site does not rewrite its baseline file per request.
+- **Bounded.** At most 32 parameters per request, and the flush interval bounds
+  what is lost on a crash.
+- **Fail-open.** Any error is logged and swallowed; learning never affects a
+  request.
+
+`pillar waf ml status` shows the baseline sites. `POST /waf/observe` remains
+available for feeding a known-benign request explicitly.
 
 ---
 

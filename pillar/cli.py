@@ -19,6 +19,7 @@ from pillar.remediation.process import ProcessRemediator
 from pillar.remediation.quarantine import QuarantineVault
 from pillar.remediation.wordpress import WordPressRemediator
 from pillar.scanner.pipeline import Scanner, Verdict
+from pillar.scanner.watcher import Watcher
 from pillar.scanner.yara_engine import YaraEngine
 
 app = typer.Typer(help="Pillar — antimalware & WAF for cPanel servers", no_args_is_help=True)
@@ -50,6 +51,122 @@ def _ctx():
 def version() -> None:
     """Show version."""
     typer.echo(f"pillar {__version__}")
+
+
+@app.command()
+def watch(
+    path: list[Path] = typer.Option(  # noqa: B008
+        None,
+        "--path",
+        "-p",
+        help="Directory to watch (repeatable). Default: /home on POSIX.",
+    ),
+    debounce: float = typer.Option(  # noqa: B008
+        2.0, "--debounce", min=0.1, max=60.0, help="Coalesce window per file, seconds"
+    ),
+    mode: Mode | None = typer.Option(  # noqa: B008
+        None, "--mode", help="Override policy mode for this run (detect-only|active)"
+    ),
+) -> None:
+    """Watch web roots and scan files as they change (real-time protection).
+
+    Runs until SIGINT/SIGTERM. The watcher fires callbacks on a background
+    thread while the SQLite handles are thread-bound, so paths are marshalled
+    through a queue and every scan happens on the main thread.
+    """
+    import queue
+    import signal
+    import threading
+
+    settings, cache, db, vault = _ctx()
+    effective_mode = mode or settings.mode
+
+    roots = [p for p in (path or []) if p.is_dir()]
+    if not roots:
+        default_root = Path("/home")
+        if default_root.is_dir():
+            roots = [default_root]
+        else:
+            typer.secho(
+                "No watchable directory. Pass --path <dir> (repeatable).",
+                fg=typer.colors.RED,
+            )
+            raise typer.Exit(code=2)
+
+    scanner = Scanner(
+        cache,
+        YaraEngine(settings.resolved_yara_rules_dir),
+        max_file_size_mb=settings.max_file_size_mb,
+        heuristics_enabled=settings.heuristics_enabled,
+    )
+    engine = PolicyEngine(mode=effective_mode)
+    executor = RemediationExecutor(vault=vault, dry_run=effective_mode == "detect-only")
+
+    def handle(target: Path) -> None:
+        try:
+            result = scanner.scan_file(target)
+        except OSError as exc:
+            log.debug("scan skipped %s: %s", target, exc)
+            return
+        if result.verdict == Verdict.CLEAN:
+            return
+        owner = _owner_of(target)
+        try:
+            sha = _file_sha256(target)
+        except OSError:
+            sha = ""
+        typer.secho(
+            f"[{result.verdict.value.upper():10s}] {target}",
+            fg=typer.colors.RED if result.verdict == Verdict.MALICIOUS else typer.colors.YELLOW,
+        )
+        for reason in result.reasons:
+            typer.echo(f"    - {reason}")
+        db.save_finding(str(target), result.verdict.value, result.reasons, sha, scan_type="realtime")
+        decision = engine.decide(result, owner=owner)
+        typer.echo(f"    policy: {engine.explain(decision)}")
+        outcome = executor.execute(
+            decision,
+            {"path": str(target), "sha256": sha, "reasons": result.reasons, "owner": owner},
+        )
+        for action, res in outcome.items():
+            mark = "ok" if res["success"] else "--"
+            typer.echo(f"    action {action}: [{mark}] {res['detail']}")
+
+    pending: queue.Queue[Path] = queue.Queue()
+    stop = threading.Event()
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        log.info("signal %d received, stopping", signum)
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    watcher = Watcher(roots, pending.put, debounce_seconds=debounce)
+    watcher.start()
+    typer.echo(
+        f"Watching {', '.join(str(r) for r in roots)} "
+        f"(debounce={debounce:.1f}s, mode={effective_mode}). Ctrl-C to stop."
+    )
+
+    try:
+        while not stop.is_set():
+            try:
+                target = pending.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            handle(target)
+    finally:
+        watcher.stop()
+        typer.echo("Watcher stopped.")
+
+
+def _owner_of(path: Path) -> str | None:
+    """cPanel account owning *path*: the first component under /home."""
+    parts = path.parts
+    if len(parts) > 2 and parts[1] == "home":
+        return parts[2]
+    return None
 
 
 @app.command()

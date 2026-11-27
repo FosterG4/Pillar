@@ -221,13 +221,12 @@ else
     run "$VENV/bin/pip" install --quiet --upgrade "$SRC[api,yara]"
 fi
 
-# The watcher runner is a plain script, not part of the wheel.
-if [ -f "$SCRIPT_DIR/bin/pillar-watch-runner" ]; then
-    run install -m 0755 -o root -g root \
-        "$SCRIPT_DIR/bin/pillar-watch-runner" "$PREFIX/bin/pillar-watch-runner"
-    ok "installed $PREFIX/bin/pillar-watch-runner"
+# The watcher is driven by `pillar watch` (part of the installed package), so
+# there is no separate runner script to install.
+if [ -x "$VENV/bin/pillar" ]; then
+    ok "pillar CLI installed at $VENV/bin/pillar (provides 'pillar watch')"
 else
-    warn "deploy/bin/pillar-watch-runner missing; pillar-watch.service will not start"
+    warn "$VENV/bin/pillar missing; pillar-watch.service will not start"
 fi
 
 # ---------------------------------------------------------------------------

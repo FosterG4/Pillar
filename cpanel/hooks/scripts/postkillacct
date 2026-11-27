@@ -1,0 +1,81 @@
+#!/usr/local/cpanel/3rdparty/bin/perl
+#
+# Pillar hook: postkillacct -- an account has been terminated.
+#
+# prekillacct already asked the agent to unregister.  This hook is the safety
+# net: it retries the unregister (the agent may have been down a moment ago)
+# and removes any leftover state file so a re-created account of the same name
+# starts from a clean slate.
+#
+# This script MUST exit 0.
+
+use strict;
+use warnings;
+
+use FindBin ();
+use lib '/usr/local/cpanel/3rdparty/pillar/lib';
+use lib $FindBin::Bin . '/../lib';    # repo layout, for testing
+
+my $EVENT = 'postkillacct';
+
+sub _log {
+    my ( $level, $message ) = @_;
+    if ( defined &PillarHooks::logmsg ) {
+        eval { PillarHooks::logmsg( $level, $message ); 1 } or do {
+            print STDERR "pillar-hooks[$level]: $message\n";
+        };
+        return;
+    }
+    print STDERR "pillar-hooks[$level]: $message\n";
+}
+
+sub _account_name {
+    my $user = $ARGV[0];
+    $user = $ENV{REMOTE_USER} unless defined $user && length $user;
+    return undef unless defined $user && length $user;
+    $user =~ s/\A\s+//;
+    $user =~ s/\s+\z//;
+    return length $user ? $user : undef;
+}
+
+my $exit = eval {
+    my $loaded = eval { require PillarHooks; 1 };
+    if ( !$loaded ) {
+        my $err = $@ || 'unknown error';
+        $err =~ s/\s+\z//;
+        _log( 'error', "$EVENT: cannot load PillarHooks: $err" );
+        return 0;
+    }
+
+    my $user = _account_name();
+    if ( !defined $user ) {
+        _log( 'warning', "$EVENT: no account name in ARGV[0] or REMOTE_USER" );
+        return 0;
+    }
+
+    # Only retry the agent call when prekillacct left a state file behind;
+    # otherwise this is a no-op and we do not generate pointless API traffic.
+    if ( PillarHooks::is_registered($user) ) {
+        my ( $ok, $result ) = PillarHooks::unregister_account($user);
+        if ($ok) {
+            _log( 'info', "$EVENT: unregistered $user (retry)" );
+        }
+        else {
+            _log( 'warning', "$EVENT: could not unregister $user: $result" );
+        }
+    }
+
+    # The home directory is gone; never leave a state file pointing at it.
+    my ( $cleaned, $cleanup_err ) = PillarHooks::cleanup_state($user);
+    _log( 'warning', "$EVENT: could not remove state for $user: $cleanup_err" )
+        unless $cleaned;
+
+    return 0;
+};
+
+if ( my $err = $@ ) {
+    $err =~ s/\s+\z//;
+    _log( 'error', "$EVENT: unhandled error: $err" );
+}
+
+exit 0;
