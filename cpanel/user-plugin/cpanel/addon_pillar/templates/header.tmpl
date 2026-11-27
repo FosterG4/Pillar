@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pillar Security — [% title %]</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1c2430; --muted: #5b6878;
+    --line: #dde3ea; --accent: #1f6feb; --bad: #b42318; --warn: #b54708;
+    --ok: #067647;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 0 3rem; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    background: var(--panel); border-bottom: 1px solid var(--line);
+    padding: 1rem 1.5rem;
+  }
+  header h1 { margin: 0 0 .25rem; font-size: 1.15rem; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: .85rem; }
+  nav { margin-top: .75rem; display: flex; gap: .25rem; flex-wrap: wrap; }
+  nav a {
+    padding: .4rem .8rem; border-radius: 6px; text-decoration: none;
+    color: var(--muted); font-weight: 500;
+  }
+  nav a:hover { background: var(--bg); color: var(--ink); }
+  nav a.active { background: var(--accent); color: #fff; }
+  main { max-width: 1100px; margin: 1.5rem auto; padding: 0 1.5rem; }
+  .banner {
+    padding: .6rem .9rem; border-radius: 6px; margin-bottom: 1rem;
+    font-size: .875rem; border: 1px solid transparent;
+  }
+  .banner.ok  { background: #ecfdf3; border-color: #abefc6; color: var(--ok); }
+  .banner.bad { background: #fef3f2; border-color: #fecdca; color: var(--bad); }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 1.25rem; margin-bottom: 1rem;
+  }
+  .panel h2 { margin: 0 0 .75rem; font-size: 1rem; font-weight: 600; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: .75rem; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 1rem;
+  }
+  .card .n { font-size: 1.75rem; font-weight: 600; line-height: 1.1; }
+  .card .l { color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; }
+  .card.bad .n { color: var(--bad); }
+  .card.warn .n { color: var(--warn); }
+  table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+  th, td { text-align: left; padding: .55rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: .78rem; text-transform: uppercase; letter-spacing: .03em; }
+  tr:last-child td { border-bottom: none; }
+  td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; }
+  .tag { display: inline-block; padding: .1rem .45rem; border-radius: 4px; font-size: .75rem; font-weight: 600; }
+  .tag.bad  { background: #fef3f2; color: var(--bad); }
+  .tag.warn { background: #fffaeb; color: var(--warn); }
+  .tag.ok   { background: #ecfdf3; color: var(--ok); }
+  .empty { color: var(--muted); font-style: italic; padding: 1rem 0; }
+  button {
+    font: inherit; padding: .35rem .75rem; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.danger { border-color: #fecdca; color: var(--bad); }
+  button.danger:hover { background: #fef3f2; }
+  select, input[type=text] {
+    font: inherit; padding: .35rem .5rem; border: 1px solid var(--line);
+    border-radius: 6px; background: var(--panel); color: var(--ink);
+  }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin-bottom: .75rem; }
+  .muted { color: var(--muted); }
+  footer { max-width: 1100px; margin: 2rem auto 0; padding: 0 1.5rem; color: var(--muted); font-size: .8rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pillar Security</h1>
+  <div class="sub">Malware scanning and web application firewall for your account</div>
+  <nav>[% nav %]</nav>
+</header>
+<main>
+[% health %]

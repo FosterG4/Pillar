@@ -1,0 +1,15 @@
+#!/usr/bin/make -f
+# Minimal dh rules file. debhelper-compat (= 13) is declared in control, so no
+# debian/compat file is needed (see deploy/README.md).
+
+%:
+	dh $@
+
+# The agent is pure Python and is installed into /opt/pillar/venv by postinst,
+# so there is nothing to build or strip.
+override_dh_auto_configure:
+override_dh_auto_build:
+override_dh_auto_test:
+override_dh_strip:
+override_dh_dwz:
+override_dh_python3:

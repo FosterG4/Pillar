@@ -115,12 +115,12 @@ class IntelCache:
         if row is None:
             return None
         return {
-            "feed": row[0],
-            "path": row[1],
-            "sha256": row[2],
-            "size": row[3],
-            "items": row[4],
-            "fetched_at": row[5],
+            "feed": str(row[0]),
+            "path": str(row[1]),
+            "sha256": str(row[2]),
+            "size": int(row[3]),
+            "items": int(row[4]),
+            "fetched_at": int(row[5]),
         }
 
     # --- reads ---

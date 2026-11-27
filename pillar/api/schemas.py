@@ -1,0 +1,316 @@
+"""Pydantic v2 request and response models for the Pillar REST API.
+
+Request bodies set ``extra="forbid"`` so a typo in a plugin call fails loudly
+with 422 instead of being silently ignored. Response models are the contract
+the cPanel/WHM plugins and the PHP sensor parse, so their field names and
+shapes are deliberately stable.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+#: Policy mode accepted by ``POST /scan``.
+ScanMode = Literal["detect-only", "active"]
+
+#: Verdicts the scanner can produce.
+VerdictName = Literal["clean", "suspicious", "malicious"]
+
+#: Actions the WAF detector can recommend.
+WafAction = Literal["allow", "log", "block"]
+
+
+# ---------------------------------------------------------------------------
+# Health and status
+# ---------------------------------------------------------------------------
+
+
+class HealthResponse(BaseModel):
+    """Liveness probe result. Served without authentication."""
+
+    status: Literal["ok"] = Field(default="ok", description="Always ``ok`` when the process is up.")
+    version: str = Field(description="Pillar agent version.", examples=["0.1.0"])
+    uptime_seconds: float = Field(description="Seconds since the API started.", examples=[42.5])
+    components: dict[str, bool] = Field(
+        description="Availability of the optional components (``yara``, ``ml``, ``intel``).",
+        examples=[{"yara": True, "ml": True, "intel": True}],
+    )
+
+
+class IntelSyncStateModel(BaseModel):
+    """Last successful sync of one threat-intel feed."""
+
+    feed: str = Field(description="Feed name.", examples=["malwarebazaar_recent"])
+    last_sync: int = Field(description="Unix timestamp of the last sync.", examples=[1717000000])
+    items: int = Field(description="Indicators written by that sync.", examples=[512])
+
+
+class IntelFeedFileModel(BaseModel):
+    """A downloaded feed artifact (YARA pack, ClamAV DB, URL list)."""
+
+    feed: str = Field(description="Feed name.", examples=["yaraify_rules"])
+    path: str = Field(description="Where the artifact was written.")
+    sha256: str = Field(description="SHA-256 of the downloaded payload.")
+    size: int = Field(description="Payload size in bytes.")
+    items: int = Field(description="Rules, signatures or lines in the artifact.")
+    fetched_at: int = Field(description="Unix timestamp of the download.")
+
+
+class IntelResponse(BaseModel):
+    """Threat-intel cache state."""
+
+    counts: dict[str, int] = Field(
+        description="Indicator count per source.",
+        examples=[{"malwarebazaar": 1200, "otx": 340}],
+    )
+    sync_state: list[IntelSyncStateModel] = Field(description="Per-feed sync state.")
+    feed_files: list[IntelFeedFileModel] = Field(description="Downloaded feed artifacts.")
+
+
+class MlThresholdsModel(BaseModel):
+    """Detection thresholds currently in force."""
+
+    supervised_block: float = Field(description="Supervised score at or above which to block.")
+    supervised_log: float = Field(description="Supervised score at or above which to log.")
+    baseline_block: float = Field(description="Baseline anomaly score at or above which to block.")
+    baseline_log: float = Field(description="Baseline anomaly score at or above which to log.")
+    require_agreement: bool = Field(description="Both models must agree before an ML-only block.")
+
+
+class BaselineInfoModel(BaseModel):
+    """Per-site behavioural baselines known to the agent."""
+
+    dir: str = Field(description="Directory holding the baseline JSON files.")
+    sites: list[str] = Field(description="Site ids with a loaded baseline.", examples=[["shop.example.com"]])
+
+
+class MlStatusResponse(BaseModel):
+    """Supervised model metadata, baseline sites and thresholds."""
+
+    enabled: bool = Field(description="Whether ML scoring is enabled.")
+    thresholds: MlThresholdsModel = Field(description="Active detection thresholds.")
+    supervised: dict[str, Any] = Field(description="Supervised model training metadata.")
+    model_path: str = Field(description="Path of the supervised model file.")
+    baselines: BaselineInfoModel = Field(description="Per-site baseline inventory.")
+
+
+class StatusResponse(BaseModel):
+    """Full agent status."""
+
+    version: str = Field(description="Pillar agent version.")
+    uptime_seconds: float = Field(description="Seconds since the API started.")
+    mode: ScanMode = Field(description="Configured remediation policy mode.")
+    components: dict[str, bool] = Field(description="Component availability.")
+    findings: dict[str, int] = Field(
+        description="Persisted finding counts per verdict.",
+        examples=[{"clean": 10, "suspicious": 2, "malicious": 1}],
+    )
+    intel: IntelResponse = Field(description="Threat-intel cache state.")
+    ml: MlStatusResponse = Field(description="Machine-learning status.")
+
+
+# ---------------------------------------------------------------------------
+# Scanning
+# ---------------------------------------------------------------------------
+
+
+class ScanRequest(BaseModel):
+    """Body of ``POST /scan``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(
+        min_length=1,
+        description="Absolute path to a file or directory. Must resolve inside an allowed scan root.",
+        examples=["/home/alice/public_html"],
+    )
+    mode: ScanMode = Field(
+        default="detect-only",
+        description=(
+            "Requested policy mode. ``active`` only takes effect when the agent itself runs in "
+            "``active`` mode; otherwise the scan stays detect-only."
+        ),
+        examples=["detect-only"],
+    )
+
+
+class ScanResultModel(BaseModel):
+    """One scanned file."""
+
+    path: str = Field(description="Scanned file path.")
+    verdict: VerdictName = Field(description="Scanner verdict.")
+    reasons: list[str] = Field(default_factory=list, description="Human-readable reasons.")
+    yara_rules: list[str] = Field(default_factory=list, description="Matched YARA rules.")
+    heuristic_hits: list[str] = Field(default_factory=list, description="Matched heuristic rule ids.")
+    duration_ms: int = Field(default=0, description="Scan duration in milliseconds.")
+    sha256: str | None = Field(default=None, description="SHA-256 of the file (non-clean results only).")
+    quarantined: str | None = Field(
+        default=None,
+        description="Quarantine record id when the file was moved to the vault.",
+    )
+
+
+class ScanResponse(BaseModel):
+    """Result of ``POST /scan``."""
+
+    path: str = Field(description="Resolved path that was scanned.")
+    mode: ScanMode = Field(description="Effective policy mode used for this scan.")
+    scanned: int = Field(description="Number of files scanned.")
+    counts: dict[str, int] = Field(description="Result count per verdict.")
+    results: list[ScanResultModel] = Field(description="Per-file results.")
+
+
+# ---------------------------------------------------------------------------
+# Findings
+# ---------------------------------------------------------------------------
+
+
+class FindingModel(BaseModel):
+    """A persisted finding."""
+
+    id: int = Field(description="Row id.")
+    ts: int = Field(description="Unix timestamp of the finding.")
+    path: str = Field(description="Path the finding refers to.")
+    verdict: str = Field(description="Verdict recorded for the finding.")
+    reasons: list[str] = Field(description="Reasons recorded with the finding.")
+    sha256: str | None = Field(default=None, description="SHA-256 of the file, when known.")
+    scan_type: str = Field(description="How the scan was triggered.", examples=["ondemand"])
+
+
+class FindingsResponse(BaseModel):
+    """Result of ``GET /findings``."""
+
+    count: int = Field(description="Number of findings returned.")
+    findings: list[FindingModel] = Field(description="Findings, newest first.")
+
+
+# ---------------------------------------------------------------------------
+# Quarantine
+# ---------------------------------------------------------------------------
+
+
+class QuarantineRecordModel(BaseModel):
+    """A quarantined file."""
+
+    id: str = Field(description="Quarantine record id.")
+    original_path: str = Field(description="Where the file was before quarantine.")
+    quarantine_path: str = Field(description="Where the file is stored now.")
+    sha256: str = Field(description="SHA-256 of the quarantined file.")
+    verdict: str = Field(description="Verdict that triggered quarantine.")
+    reasons: list[str] = Field(description="Reasons recorded with the record.")
+    owner: str | None = Field(default=None, description="cPanel account that owned the file.")
+    quarantined_at: int = Field(description="Unix timestamp of quarantine.")
+    restored_at: int | None = Field(default=None, description="Unix timestamp of restore, if restored.")
+
+
+class QuarantineResponse(BaseModel):
+    """Result of ``GET /quarantine``."""
+
+    count: int = Field(description="Number of records returned.")
+    records: list[QuarantineRecordModel] = Field(description="Quarantine records.")
+
+
+class RestoreResponse(BaseModel):
+    """Result of ``POST /quarantine/{record_id}/restore``."""
+
+    record_id: str = Field(description="Restored record id.")
+    restored_to: str = Field(description="Path the file was restored to.")
+
+
+# ---------------------------------------------------------------------------
+# WAF
+# ---------------------------------------------------------------------------
+
+
+class WafEventModel(BaseModel):
+    """A recorded WAF event."""
+
+    id: int = Field(description="Row id.")
+    ts: int = Field(description="Unix timestamp of the event.")
+    client_ip: str | None = Field(default=None, description="Client address, when known.")
+    vhost: str | None = Field(default=None, description="Virtual host, when known.")
+    rule_id: str = Field(description="Rule or signal that produced the event.")
+    action: str = Field(description="Action taken.", examples=["block"])
+    detail: str | None = Field(default=None, description="Free-form detail.")
+
+
+class WafEventsResponse(BaseModel):
+    """Result of ``GET /waf/events``."""
+
+    count: int = Field(description="Number of events returned.")
+    events: list[WafEventModel] = Field(description="Events, newest first.")
+
+
+class WafInspectRequest(BaseModel):
+    """Body of ``POST /waf/inspect``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    params: dict[str, str] = Field(
+        default_factory=dict,
+        description="Request parameters to score (GET and POST values, flattened to strings).",
+        examples=[{"q": "1' UNION SELECT username, password FROM users-- -"}],
+    )
+    site: str = Field(
+        default="",
+        max_length=253,
+        description="Site id used to select the per-site behavioural baseline.",
+        examples=["shop.example.com"],
+    )
+    user_agent: str = Field(
+        default="",
+        max_length=1024,
+        description="User-Agent header value, scored alongside the parameters.",
+    )
+
+
+class WafSignalModel(BaseModel):
+    """One contributing detection signal."""
+
+    kind: str = Field(description="Signal family: ``rule``, ``supervised`` or ``baseline``.")
+    name: str = Field(description="Rule id or model name.")
+    score: float = Field(description="Signal score in ``[0, 1]``.")
+    detail: str = Field(description="Short human-readable explanation.")
+
+
+class WafInspectResponse(BaseModel):
+    """Stable, small verdict shape parsed by the PHP sensor."""
+
+    action: WafAction = Field(description="Recommended action.")
+    score: float = Field(description="Combined score in ``[0, 1]``.")
+    blocked: bool = Field(description="True when ``action`` is ``block``.")
+    signals: list[WafSignalModel] = Field(description="Contributing signals, strongest first.")
+    explain: str = Field(description="One-line human-readable summary.")
+    degraded: bool = Field(
+        default=False,
+        description="True when the detector was unavailable and the request was allowed.",
+    )
+
+
+class WafObserveRequest(BaseModel):
+    """Body of ``POST /waf/observe``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    params: dict[str, str] = Field(
+        default_factory=dict,
+        description="Parameters of a request the operator considers benign.",
+        examples=[{"q": "blue running shoes"}],
+    )
+    site: str = Field(
+        min_length=1,
+        max_length=253,
+        description="Site id whose baseline learns from this request.",
+        examples=["shop.example.com"],
+    )
+
+
+class WafObserveResponse(BaseModel):
+    """Result of ``POST /waf/observe``."""
+
+    site: str = Field(description="Site id that was updated.")
+    observed: int = Field(description="Number of parameters fed into the baseline.")
+    ready: bool = Field(description="Whether the baseline now holds enough samples to score.")
+    observations: int = Field(description="Total observations recorded for the site.")

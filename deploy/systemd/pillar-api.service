@@ -1,0 +1,48 @@
+[Unit]
+Description=Pillar REST API (local cPanel plugin backend)
+Documentation=https://github.com/FosterG4/Pillar
+After=network.target
+PartOf=pillar.target
+# NOTE: `pillar.api.app` is not implemented yet (Phase 5). Until it lands this
+# unit exits immediately; the start-rate limit below stops it from looping.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=pillar
+Group=pillar
+EnvironmentFile=-/etc/pillar/pillar.env
+WorkingDirectory=/var/lib/pillar
+# Bind to loopback only: the cPanel/WHM plugins call this locally and it must
+# never be reachable from the network. Do not change to 0.0.0.0.
+ExecStart=/opt/pillar/venv/bin/uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410
+Restart=on-failure
+RestartSec=5
+
+# --- Hardening ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+ReadWritePaths=/var/lib/pillar /var/log/pillar
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=1G
+CPUQuota=50%
+
+[Install]
+WantedBy=pillar.target

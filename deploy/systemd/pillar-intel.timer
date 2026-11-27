@@ -1,0 +1,19 @@
+[Unit]
+Description=Pillar threat-intel sync cadence
+Documentation=https://github.com/FosterG4/Pillar
+PartOf=pillar.target
+
+[Timer]
+# First pass shortly after boot, then every 15 minutes. The scheduler inside
+# `pillar intel sync` additionally honours each feed's own minimum interval
+# (PILLAR_MB_RECENT_INTERVAL_MINUTES, PILLAR_OTX_INTERVAL_MINUTES, ...), so a
+# 15-minute tick never exceeds the abuse.ch fetch limits.
+OnBootSec=5min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+AccuracySec=1min
+Persistent=true
+Unit=pillar-intel.service
+
+[Install]
+WantedBy=pillar.target

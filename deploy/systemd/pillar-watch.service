@@ -1,0 +1,53 @@
+[Unit]
+Description=Pillar real-time file watcher
+Documentation=https://github.com/FosterG4/Pillar
+After=network.target
+PartOf=pillar.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=pillar
+Group=pillar
+EnvironmentFile=-/etc/pillar/pillar.env
+WorkingDirectory=/var/lib/pillar
+# TODO(phase-5): `pillar/scanner/watcher.py` exposes only the `Watcher` class
+# (no `__main__` block) and `pillar/cli.py` has no `watch` command, so there is
+# no runnable entry point yet. `pillar-watch-runner` is a thin wrapper shipped
+# in deploy/bin/ that drives Watcher + Scanner; it is installed to
+# /opt/pillar/bin/pillar-watch-runner by install.sh and the RPM/DEB packages.
+# Replace this ExecStart with `/opt/pillar/venv/bin/pillar watch` once that CLI
+# command exists.
+ExecStart=/opt/pillar/venv/bin/python /opt/pillar/bin/pillar-watch-runner
+Restart=on-failure
+RestartSec=10
+
+# --- Hardening ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+# The watcher must read the hosted sites, which live under /home on cPanel.
+ReadOnlyPaths=/home
+ReadWritePaths=/var/lib/pillar /var/log/pillar
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=1G
+CPUQuota=50%
+
+[Install]
+WantedBy=pillar.target

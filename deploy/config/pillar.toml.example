@@ -1,0 +1,64 @@
+# Pillar TOML configuration (optional)
+#
+# NOTE: the agent does not read TOML yet. `pillar.config.Settings` is a
+# pydantic-settings model that reads environment variables (PILLAR_ prefix) and
+# an env file only. This file documents the intended layout so a future
+# `PILLAR_CONFIG_FILE` loader can adopt it without a breaking change.
+#
+# For now, configure Pillar through /etc/pillar/pillar.env — see
+# config/pillar.env.example.
+
+[paths]
+state_dir = "/var/lib/pillar"
+quarantine_dir = "/var/lib/pillar/quarantine"
+db_path = "/var/lib/pillar/pillar.db"
+yara_rules_dir = "/var/lib/pillar/yara-rules"
+
+[intel]
+# Free keys: https://auth.abuse.ch/ and https://otx.alienvault.com/
+# Leave empty to disable only the feeds that need them.
+malwarebazaar_auth_key = ""
+otx_api_key = ""
+mb_recent_interval_minutes = 15
+mb_full_interval_hours = 24
+otx_interval_minutes = 60
+
+[intel.yaraify]
+enabled = true
+interval_minutes = 60
+
+[intel.urlhaus]
+enabled = true
+interval_minutes = 15
+
+[intel.mb_batches]
+enabled = false
+kind = "hourly"
+
+[scanner]
+max_file_size_mb = 20
+heuristics_enabled = true
+
+[policy]
+# "detect-only" or "active"
+mode = "detect-only"
+
+[ml]
+enabled = true
+model_path = "/var/lib/pillar/ml/supervised.json"
+baseline_dir = "/var/lib/pillar/ml/baselines"
+supervised_block = 0.90
+supervised_log = 0.60
+baseline_block = 0.95
+baseline_log = 0.75
+require_agreement = false
+
+[api]
+# Loopback only — never expose the API to the network.
+host = "127.0.0.1"
+port = 8410
+token = ""
+
+[watch]
+paths = ["/home"]
+debounce_seconds = 2.0

@@ -1,0 +1,93 @@
+[% INCLUDE header.tmpl %]
+
+[% IF !status_ok %]
+  <div class="notice bad">
+    <strong>Could not load status.</strong>
+    [% status_error %]
+  </div>
+[% END %]
+
+<div class="card">
+  <h2>Findings</h2>
+  <div class="grid">
+    <div class="stat">
+      <div class="label">Total</div>
+      <div class="value">[% findings_total %]</div>
+      <div class="note">all recorded verdicts</div>
+    </div>
+    <div class="stat [% IF findings_malicious > 0 %]bad[% END %]">
+      <div class="label">Malicious</div>
+      <div class="value">[% findings_malicious %]</div>
+      <div class="note">confirmed threats</div>
+    </div>
+    <div class="stat [% IF findings_suspicious > 0 %]warn[% END %]">
+      <div class="label">Suspicious</div>
+      <div class="value">[% findings_suspicious %]</div>
+      <div class="note">needs review</div>
+    </div>
+    <div class="stat">
+      <div class="label">Quarantined</div>
+      <div class="value">[% quarantine_count %]</div>
+      <div class="note">files held in the vault</div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Threat intel</h2>
+  <div class="grid">
+    <div class="stat">
+      <div class="label">Indicators</div>
+      <div class="value">[% intel_total %]</div>
+      <div class="note">hashes and IOCs cached locally</div>
+    </div>
+    [% FOREACH pair IN intel_counts %]
+    <div class="stat">
+      <div class="label">[% pair.key %]</div>
+      <div class="value">[% pair.value %]</div>
+      <div class="note">by indicator type</div>
+    </div>
+    [% END %]
+  </div>
+</div>
+
+<div class="card">
+  <h2>WAF machine learning</h2>
+  <div class="grid">
+    <div class="stat">
+      <div class="label">Baseline sites</div>
+      <div class="value">[% ml_sites %]</div>
+      <div class="note">per-site unsupervised models</div>
+    </div>
+    <div class="stat">
+      <div class="label">Training samples</div>
+      <div class="value">[% ml_samples %]</div>
+      <div class="note">supervised classifier</div>
+    </div>
+    <div class="stat">
+      <div class="label">Model trained</div>
+      <div class="value" style="font-size:1rem;padding-top:.5rem">[% ml_trained_at %]</div>
+      <div class="note">last offline training run</div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Quick links</h2>
+  <div class="quick">
+    <a href="pillar.cgi?action=findings&amp;verdict=malicious&amp;token=[% csrf_token %]">Malicious findings</a>
+    <a href="pillar.cgi?action=findings&amp;verdict=suspicious&amp;token=[% csrf_token %]">Suspicious findings</a>
+    <a href="pillar.cgi?action=quarantine&amp;token=[% csrf_token %]">Quarantine vault</a>
+    <a href="pillar.cgi?action=intel&amp;token=[% csrf_token %]">Feed sync state</a>
+    <a href="pillar.cgi?action=ml&amp;token=[% csrf_token %]">ML thresholds</a>
+    <a href="pillar.cgi?action=scan&amp;token=[% csrf_token %]">Run a scan</a>
+  </div>
+</div>
+
+<footer class="foot">
+  Pillar WHM plugin v[% version %] &middot; agent <code>[% agent_url %]</code>
+</footer>
+
+</main>
+</body>
+</html>

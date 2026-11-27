@@ -1,0 +1,78 @@
+#!/bin/sh
+# Pillar postinst — create the service account, seed config, enable units.
+set -e
+
+SVC_USER=pillar
+SVC_GROUP=pillar
+STATE_DIR=/var/lib/pillar
+LOG_DIR=/var/log/pillar
+CONF_DIR=/etc/pillar
+ENV_FILE=$CONF_DIR/pillar.env
+PREFIX=/opt/pillar
+
+case "$1" in
+    configure)
+        # --- service account ---
+        if ! getent group "$SVC_GROUP" >/dev/null 2>&1; then
+            addgroup --system "$SVC_GROUP" >/dev/null
+        fi
+        if ! getent passwd "$SVC_USER" >/dev/null 2>&1; then
+            adduser --system --ingroup "$SVC_GROUP" --home "$STATE_DIR" \
+                    --no-create-home --shell /usr/sbin/nologin \
+                    --gecos "Pillar antimalware" "$SVC_USER" >/dev/null
+        fi
+
+        # --- directories ---
+        install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$STATE_DIR"
+        install -d -m 0700 -o "$SVC_USER" -g "$SVC_GROUP" "$STATE_DIR/quarantine"
+        install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$STATE_DIR/feeds"
+        install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$STATE_DIR/yara-rules"
+        install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$STATE_DIR/ml"
+        install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$STATE_DIR/ml/baselines"
+        install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$LOG_DIR"
+        install -d -m 0750 -o root -g "$SVC_GROUP" "$CONF_DIR"
+
+        # --- env file: seed on first install only, never clobber ---
+        if [ ! -f "$ENV_FILE" ]; then
+            if [ -f /usr/share/pillar/pillar.env.example ]; then
+                install -m 0600 -o root -g "$SVC_GROUP" \
+                    /usr/share/pillar/pillar.env.example "$ENV_FILE"
+            else
+                install -m 0600 -o root -g "$SVC_GROUP" /dev/null "$ENV_FILE"
+            fi
+        fi
+        chown root:"$SVC_GROUP" "$ENV_FILE"
+        chmod 0600 "$ENV_FILE"
+
+        # --- venv + agent ---
+        if [ -x /usr/bin/python3 ]; then
+            if [ ! -x "$PREFIX/venv/bin/python" ]; then
+                /usr/bin/python3 -m venv "$PREFIX/venv" >/dev/null 2>&1 || true
+            fi
+            if [ -x "$PREFIX/venv/bin/pip" ] && [ -d /usr/share/pillar/src ]; then
+                "$PREFIX/venv/bin/pip" install --quiet --upgrade \
+                    "/usr/share/pillar/src[api,yara]" >/dev/null 2>&1 || \
+                    echo "pillar: warning: pip install failed; run: $PREFIX/venv/bin/pip install '/usr/share/pillar/src[api,yara]'" >&2
+            fi
+        fi
+
+        # --- systemd ---
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable pillar.target >/dev/null 2>&1 || true
+            systemctl enable pillar-intel.timer >/dev/null 2>&1 || true
+            systemctl enable pillar-watch.service >/dev/null 2>&1 || true
+            # pillar.api.app is not implemented yet (Phase 5); do not enable it.
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

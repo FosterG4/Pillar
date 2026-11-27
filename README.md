@@ -5,8 +5,9 @@ website malware using free crowd-sourced threat intelligence (MalwareBazaar,
 AlienVault OTX) plus YARA rules and behavior heuristics, with a PHP-based WAF
 sensor for runtime protection.
 
-> **Status**: Phases 0–4 and 7 complete (scaffold, intel pipeline, scanner,
-> remediation, WAF, ML detection). See `docs/` for the roadmap.
+> **Status**: Phases 0–7 complete (scaffold, intel pipeline, scanner,
+> remediation, WAF, ML detection, REST API, cPanel/WHM plugins, packaging).
+> See `docs/` for the roadmap.
 
 ## Components
 
@@ -22,8 +23,10 @@ sensor for runtime protection.
 | WAF PHP sensor (Phase 4A) | `waf/php-sensor/` | ✅ working |
 | WAF C extension (Phase 4B) | `waf/ext/` | ✅ working |
 | ML detection (Phase 7) | `pillar/waf/ml/` | ✅ working |
-| REST API | `pillar/api/` | planned |
-| cPanel/WHM plugins | `cpanel/` | planned |
+| REST API | `pillar/api/` | ✅ working |
+| WHM admin plugin | `cpanel/whm-plugin/` | ✅ working |
+| cPanel user plugin | `cpanel/user-plugin/` | ✅ working |
+| Packaging (systemd, RPM, DEB) | `deploy/` | ✅ working |
 
 ## Install (dev)
 
@@ -90,6 +93,68 @@ pillar waf ml baseline shop.example.com benign.jsonl
 
 See [docs/ml-model.md](docs/ml-model.md) for the feature set, scoring formulas,
 thresholds, rollout procedure and privacy stance.
+
+## REST API
+
+The agent exposes a FastAPI control plane on `127.0.0.1:8410` (loopback only).
+Every endpoint except `/health` requires a bearer token, and the app **refuses
+to start** without one.
+
+```bash
+# Generate a token
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+
+# Run it
+uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410
+```
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Liveness (no auth) |
+| GET | `/status` | Findings, intel and ML status |
+| POST | `/scan` | Scan a file or directory |
+| GET | `/findings` | Recent findings |
+| GET | `/quarantine` | Quarantined files |
+| POST | `/quarantine/{id}/restore` | Restore a file |
+| GET | `/intel` | Feed sync state and artifacts |
+| GET | `/waf/events` | Recent WAF events |
+| POST | `/waf/inspect` | Score a request (rules + both ML models) |
+| POST | `/waf/observe` | Feed a benign request into a site baseline |
+| GET | `/ml/status` | Model metadata and thresholds |
+
+OpenAPI docs at `/docs`. `POST /scan` rejects any path outside
+`PILLAR_API_SCAN_ROOTS` (default `/home:/var/www:/tmp`), including symlinks that
+escape the root.
+
+## cPanel / WHM plugins
+
+| Plugin | Path | Audience |
+|---|---|---|
+| WHM admin | `cpanel/whm-plugin/` | Hosting admin: all findings, quarantine browser, feed health, ML status |
+| cPanel user | `cpanel/user-plugin/` | Customer: their own findings, quarantine, WAF blocks |
+
+Both are Perl CGI plugins using `Cpanel::Template` with a built-in fallback
+renderer. Install with `sh install.sh` as root, then set the API token in
+`/etc/pillar/whm.conf` or `/etc/pillar/user.conf`.
+
+The user plugin enforces account scoping **client-side** as well as relying on
+the agent's filtering: `assert_own_path()` rejects traversal, NUL/newline
+injection and symlinks that escape `/home/<user>/`.
+
+## Deployment
+
+```bash
+cd deploy
+sh install.sh --dry-run     # show what would happen
+sh install.sh               # install
+```
+
+Installs a `pillar` system user, a venv at `/opt/pillar/venv`, systemd units
+(`pillar-intel.timer`, `pillar-api.service`, `pillar-watch.service`), logrotate
+and tmpfiles configs. Idempotent — re-running never clobbers
+`/etc/pillar/pillar.env`.
+
+RPM spec at `deploy/rpm/pillar.spec`, Debian packaging at `deploy/deb/`.
 
 ## Threat intel feeds
 

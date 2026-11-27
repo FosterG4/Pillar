@@ -1,0 +1,23 @@
+Source: pillar
+Section: admin
+Priority: optional
+Maintainer: Pillar Maintainers <maintainers@pillar.invalid>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Homepage: https://github.com/FosterG4/Pillar
+Rules-Requires-Root: no
+
+Package: pillar
+Architecture: all
+Depends: python3 (>= 3.11), python3-venv, systemd, logrotate, ${misc:Depends}
+Description: Antimalware and WAF platform for cPanel hosting servers
+ Pillar detects and remediates website malware on cPanel hosting servers
+ using free crowd-sourced threat intelligence (MalwareBazaar, AlienVault OTX,
+ YARAify, URLhaus) plus YARA rules, behaviour heuristics and a machine-learning
+ WAF.
+ .
+ This package installs the agent, its systemd units (intel sync timer, local
+ REST API, real-time file watcher), logrotate and tmpfiles configuration.
+ .
+ The WAF PHP sensor is a separate PHP extension built against EasyApache 4;
+ see waf/ext/README.md.

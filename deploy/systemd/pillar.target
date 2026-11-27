@@ -1,0 +1,9 @@
+[Unit]
+Description=Pillar antimalware + WAF platform
+Documentation=https://github.com/FosterG4/Pillar
+Wants=pillar-intel.timer pillar-api.service pillar-watch.service
+After=network-online.target
+AllowIsolate=yes
+
+[Install]
+WantedBy=multi-user.target

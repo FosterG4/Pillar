@@ -1,0 +1,105 @@
+[% INCLUDE header.tmpl %]
+
+[% IF notice %]
+<div class="notice [% notice_class %]">[% notice %]</div>
+[% END %]
+
+[% IF has_confirm %]
+<div class="card">
+  <h2>Confirm restore</h2>
+  [% IF confirm_valid %]
+  <p>
+    Restoring puts the file back at its original path and removes it from the quarantine vault.
+    If the file is still malicious it will be detected again on the next scan.
+  </p>
+  <p class="mono">record id: [% confirm_id %]</p>
+  <form method="post" action="pillar.cgi" class="inline">
+    <input type="hidden" name="action" value="restore">
+    <input type="hidden" name="token" value="[% csrf_token %]">
+    <input type="hidden" name="id" value="[% confirm_id %]">
+    <input type="hidden" name="confirm" value="1">
+    <button class="danger" type="submit">Yes, restore this file</button>
+  </form>
+  <a class="btn" href="pillar.cgi?action=quarantine&amp;token=[% csrf_token %]">Cancel</a>
+  [% ELSE %]
+  <div class="notice bad">No quarantine record id was supplied.</div>
+  <a class="btn" href="pillar.cgi?action=quarantine&amp;token=[% csrf_token %]">Back to quarantine</a>
+  [% END %]
+</div>
+[% ELSE %]
+
+<div class="card">
+  <h2>Quarantine vault <span class="hint">&mdash; [% row_count %] record(s)</span></h2>
+
+  [% IF !load_ok %]
+  <div class="notice bad">[% load_error %]</div>
+  [% END %]
+
+  <form method="get" action="pillar.cgi">
+    <input type="hidden" name="action" value="quarantine">
+    <input type="hidden" name="token" value="[% csrf_token %]">
+    <div class="filters">
+      <label>Restored records
+        <select name="include_restored">
+          <option value="0">hide</option>
+          <option value="1">show</option>
+        </select>
+      </label>
+      <button type="submit">Apply</button>
+    </div>
+  </form>
+
+  [% IF row_count == 0 %]
+  <div class="empty">Nothing is quarantined.</div>
+  [% ELSE %]
+  <table>
+    <thead>
+      <tr>
+        <th>Quarantined (UTC)</th>
+        <th>Original path</th>
+        <th>Owner</th>
+        <th>Verdict</th>
+        <th>Reasons</th>
+        <th>SHA-256</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      [% FOREACH row IN rows %]
+      <tr>
+        <td class="mono">[% row.quarantined %]</td>
+        <td class="path">[% row.original_path %]</td>
+        <td class="mono">[% row.owner %]</td>
+        <td><span class="pill [% row.verdict_class %]">[% row.verdict %]</span></td>
+        <td class="reasons">[% row.reasons %]</td>
+        <td class="mono">[% row.sha256 %]</td>
+        <td>
+          [% IF row.restored %]
+            <span class="pill v-clean">restored</span>
+            <div class="mono" style="color:#656d76;font-size:.72rem">[% row.restored_at %]</div>
+          [% ELSE %]
+            <form method="post" action="pillar.cgi" class="inline"
+                  onsubmit="return confirm('Restore this file to its original path?');">
+              <input type="hidden" name="action" value="restore">
+              <input type="hidden" name="token" value="[% csrf_token %]">
+              <input type="hidden" name="id" value="[% row.id %]">
+              <button type="submit">Restore</button>
+            </form>
+          [% END %]
+        </td>
+      </tr>
+      [% END %]
+    </tbody>
+  </table>
+  [% END %]
+</div>
+
+[% END %]
+
+<footer class="foot">
+  Pillar WHM plugin v[% version %] &middot; agent <code>[% agent_url %]</code>
+</footer>
+
+</main>
+</body>
+</html>

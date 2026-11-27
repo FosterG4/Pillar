@@ -1,0 +1,44 @@
+[Unit]
+Description=Pillar threat-intel sync (single pass)
+Documentation=https://github.com/FosterG4/Pillar
+After=network-online.target
+Wants=network-online.target
+PartOf=pillar.target
+
+[Service]
+Type=oneshot
+User=pillar
+Group=pillar
+EnvironmentFile=-/etc/pillar/pillar.env
+WorkingDirectory=/var/lib/pillar
+ExecStart=/opt/pillar/venv/bin/pillar intel sync
+
+# A full pass downloads the YARAify rule pack (~2 MB) plus feed deltas.
+TimeoutStartSec=1800
+
+# --- Hardening ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+ReadWritePaths=/var/lib/pillar /var/log/pillar
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=1G
+CPUQuota=50%
+
+[Install]
+WantedBy=pillar.target

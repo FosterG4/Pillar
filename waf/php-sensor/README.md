@@ -52,11 +52,50 @@ Then: `systemctl reload ea-php81-php-fpm`
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PILLAR_AGENT_URL` | `http://127.0.0.1:8410` | Agent base URL for events/upload checks |
+| `PILLAR_AGENT_URL` | `http://127.0.0.1:8410` | Agent base URL for events/upload checks/ML |
 | `PILLAR_WAF_MODE` | `monitor` | `monitor` (log only) or `block` (403 on high-severity hits) |
 | `PILLAR_WAF_LOG` | *(empty)* | Path to JSON-lines log; empty = PHP `error_log` |
 | `PILLAR_WAF_UPLOAD_CHECK` | `0` | sha256 uploaded tmp files against the agent |
 | `PILLAR_WAF_TEST_MODE` | *(empty)* | Truthy = no auto-run, no exit/403 (for testing) |
+| `PILLAR_WAF_ML` | `1` | Enable ML scoring (needs `PILLAR_API_TOKEN`) |
+| `PILLAR_WAF_ML_BLOCK` | `1` | Allow ML verdicts to block (still requires `PILLAR_WAF_MODE=block`) |
+| `PILLAR_WAF_ML_TIMEOUT_MS` | `150` | Hard timeout for the ML call, clamped to 10–2000 ms |
+| `PILLAR_WAF_SITE` | *(derived)* | Site id for the per-site baseline; defaults to the vhost |
+| `PILLAR_API_TOKEN` | *(empty)* | Bearer token for the agent API. **ML is skipped when empty** |
+
+## Machine-learning scoring
+
+After the rule pass, the sensor asks the agent to score the request with both
+ML models (see [docs/ml-model.md](../../docs/ml-model.md)):
+
+```
+POST {PILLAR_AGENT_URL}/api/v1/waf/inspect
+Authorization: Bearer {PILLAR_API_TOKEN}
+{"params": {...}, "site": "shop.example.com", "user_agent": "..."}
+→ {"action": "block", "score": 0.96, "signals": [...], "degraded": false}
+```
+
+Design points:
+
+- **Opt-in.** No `PILLAR_API_TOKEN` → no ML call at all. Sites that do not want
+  ML pay nothing.
+- **Bounded.** One attempt, hard timeout (default 150 ms), no retries, at most
+  32 parameters, values flattened to scalars.
+- **Fail-open.** Any failure — connection refused, timeout, bad JSON, unknown
+  action — yields `action=allow, degraded=true`. The sensor never blocks on an
+  ML error.
+- **Skipped when a rule already blocked**, so a deterministic hit never pays the
+  round-trip.
+- **Separately gated.** `PILLAR_WAF_ML_BLOCK=0` keeps rules blocking while ML
+  only logs — useful while a baseline is still learning.
+- **Why the agent and not in-process PHP:** the supervised model is a 4096-dim
+  logistic regression and the baseline keeps per-site Welford statistics.
+  Reimplementing them in PHP would duplicate the model and drift from the Python
+  implementation. The agent is local (`127.0.0.1`).
+
+The C extension exposes the same decision surface natively
+(`pillar_waf_ml_should_block()`, `pillar_waf_ml_enabled()`) so a native caller
+reaches an identical verdict.
 
 ## Monitor → block rollout
 
@@ -67,6 +106,9 @@ Then: `systemctl reload ea-php81-php-fpm`
    hits block.
 3. Roll out per-vhost, not globally: enable block mode on low-risk sites
    first, then the rest.
+4. For ML, raise the agent's block thresholds to `1.01` first so ML only logs,
+   let the baseline learn for a few days, then lower them. See
+   [docs/ml-model.md](../../docs/ml-model.md#rollout).
 
 ## Rules
 

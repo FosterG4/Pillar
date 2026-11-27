@@ -1,0 +1,31 @@
+# debian/pillar.install — files dh_install copies into the package.
+#
+# IMPORTANT: paths are relative to the *source tree root* (the directory that
+# contains pyproject.toml), because that is what dpkg-buildpackage uses as its
+# build root. `debian/` must therefore be copied to the repo root before
+# building — see deploy/README.md ("DEB").
+#
+#   cp -a deploy/deb/debian <repo>/debian
+#   cd <repo> && dpkg-buildpackage -us -uc -b
+#
+# debian/pillar.service is a COPY of deploy/systemd/pillar-watch.service so that
+# dh_installsystemd picks it up under the package name. The remaining units are
+# listed here explicitly; keep them in sync with deploy/systemd/.
+#
+# Paths are relative to the source tree root (the directory containing
+# pyproject.toml), which is what `dpkg-buildpackage` uses as its build root.
+
+deploy/systemd/pillar-intel.service   lib/systemd/system/
+deploy/systemd/pillar-intel.timer     lib/systemd/system/
+deploy/systemd/pillar-api.service     lib/systemd/system/
+deploy/systemd/pillar.target          lib/systemd/system/
+
+deploy/logrotate/pillar               etc/logrotate.d/
+deploy/tmpfiles/pillar.conf           usr/lib/tmpfiles.d/
+
+deploy/config/pillar.env.example      usr/share/pillar/
+deploy/bin/pillar-watch-runner        opt/pillar/bin/
+
+pillar                                usr/share/pillar/src/
+pyproject.toml                        usr/share/pillar/src/
+README.md                             usr/share/pillar/src/

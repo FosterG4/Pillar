@@ -1,0 +1,38 @@
+<div class="panel">
+  <h2>Quarantined files ([% count %])</h2>
+  <p class="muted">
+    Quarantined files are moved out of your web root and disabled. Restoring a
+    file puts it back where it was &mdash; only do this if you are sure it is safe.
+  </p>
+[% IF ok %]
+[% IF count == 0 %]
+  <p class="empty">Nothing is quarantined.</p>
+[% ELSE %]
+  <table>
+    <thead>
+      <tr><th>Quarantined</th><th>Original path</th><th>Verdict</th><th>SHA-256</th><th></th></tr>
+    </thead>
+    <tbody>
+[% FOREACH row IN rows %]
+      <tr>
+        <td class="mono">[% row.when %]</td>
+        <td class="mono">[% row.path %]</td>
+        <td><span class="tag bad">[% row.verdict %]</span></td>
+        <td class="mono">[% row.sha %]&hellip;</td>
+        <td>
+          <form method="post" action="?action=restore"
+                onsubmit="return confirm('Restore this file to its original location?');">
+            <input type="hidden" name="token" value="[% token %]">
+            <input type="hidden" name="id" value="[% row.id %]">
+            <button type="submit" class="danger">Restore</button>
+          </form>
+        </td>
+      </tr>
+[% END %]
+    </tbody>
+  </table>
+[% END %]
+[% ELSE %]
+  <p class="banner bad">Could not load quarantine: [% error %]</p>
+[% END %]
+</div>

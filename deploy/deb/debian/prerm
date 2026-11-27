@@ -1,0 +1,24 @@
+#!/bin/sh
+# Pillar prerm — stop and disable the units before removal.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl disable --now pillar.target >/dev/null 2>&1 || true
+            systemctl disable --now pillar-intel.timer >/dev/null 2>&1 || true
+            systemctl disable --now pillar-watch.service >/dev/null 2>&1 || true
+            systemctl disable --now pillar-api.service >/dev/null 2>&1 || true
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+    *)
+        echo "prerm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

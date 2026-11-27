@@ -1,0 +1,99 @@
+[% INCLUDE header.tmpl %]
+
+[% IF !load_ok %]
+<div class="notice bad">[% load_error %]</div>
+[% END %]
+
+<div class="card">
+  <h2>WAF machine learning</h2>
+  <div class="grid">
+    <div class="stat [% IF enabled %]ok[% ELSE %]warn[% END %]">
+      <div class="label">Status</div>
+      <div class="value" style="font-size:1.1rem;padding-top:.6rem">[% enabled_txt %]</div>
+      <div class="note">ML scoring in the request path</div>
+    </div>
+    <div class="stat">
+      <div class="label">Baseline sites</div>
+      <div class="value">[% site_count %]</div>
+      <div class="note">per-site unsupervised models</div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Thresholds</h2>
+  [% IF thresholds.size == 0 %]
+  <div class="empty">The agent did not report any thresholds.</div>
+  [% ELSE %]
+  <table>
+    <thead>
+      <tr><th>Threshold</th><th>Value</th></tr>
+    </thead>
+    <tbody>
+      [% FOREACH pair IN thresholds %]
+      <tr>
+        <td class="mono">[% pair.key %]</td>
+        <td class="mono">[% pair.value %]</td>
+      </tr>
+      [% END %]
+    </tbody>
+  </table>
+  [% END %]
+</div>
+
+<div class="card">
+  <h2>Supervised model</h2>
+  [% IF supervised.size == 0 %]
+  <div class="empty">No supervised model metadata reported.</div>
+  [% ELSE %]
+  <table>
+    <thead>
+      <tr><th>Property</th><th>Value</th></tr>
+    </thead>
+    <tbody>
+      [% FOREACH pair IN supervised %]
+      <tr>
+        <td class="mono">[% pair.key %]</td>
+        <td class="mono">[% pair.value %]</td>
+      </tr>
+      [% END %]
+    </tbody>
+  </table>
+  [% END %]
+</div>
+
+<div class="card">
+  <h2>Baseline sites</h2>
+  [% IF site_count == 0 %]
+  <div class="empty">No site baseline has been learned yet. Baselines build up from live traffic.</div>
+  [% ELSE %]
+  <table>
+    <thead>
+      <tr><th>Site</th><th class="num">Observations</th><th>State</th></tr>
+    </thead>
+    <tbody>
+      [% FOREACH site IN sites %]
+      <tr>
+        <td class="mono">[% site.site %]</td>
+        <td class="num">[% site.observations %]</td>
+        <td>
+          [% IF site.ready %]
+            <span class="pill v-clean">[% site.ready_txt %]</span>
+          [% ELSE %]
+            <span class="pill v-suspicious">[% site.ready_txt %]</span>
+          [% END %]
+        </td>
+      </tr>
+      [% END %]
+    </tbody>
+  </table>
+  [% END %]
+</div>
+
+<footer class="foot">
+  Pillar WHM plugin v[% version %] &middot; agent <code>[% agent_url %]</code>
+</footer>
+
+</main>
+</body>
+</html>

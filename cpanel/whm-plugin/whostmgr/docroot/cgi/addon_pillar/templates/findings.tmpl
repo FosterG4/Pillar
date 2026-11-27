@@ -1,0 +1,121 @@
+[% INCLUDE header.tmpl %]
+
+[% IF has_scan_summary %]
+<div class="card">
+  <h2>Scan result <span class="hint">&mdash; [% scan_path %] ([% scan_mode %])</span></h2>
+  [% IF scan_ok %]
+  <div class="grid">
+    <div class="stat">
+      <div class="label">Scanned</div>
+      <div class="value">[% scan_scanned %]</div>
+      <div class="note">files inspected</div>
+    </div>
+    <div class="stat ok">
+      <div class="label">Clean</div>
+      <div class="value">[% scan_clean %]</div>
+      <div class="note">no verdict</div>
+    </div>
+    <div class="stat [% IF scan_suspicious > 0 %]warn[% END %]">
+      <div class="label">Suspicious</div>
+      <div class="value">[% scan_suspicious %]</div>
+      <div class="note">review recommended</div>
+    </div>
+    <div class="stat [% IF scan_malicious > 0 %]bad[% END %]">
+      <div class="label">Malicious</div>
+      <div class="value">[% scan_malicious %]</div>
+      <div class="note">threats detected</div>
+    </div>
+  </div>
+  [% ELSE %]
+  <div class="notice bad">[% scan_error %]</div>
+  [% END %]
+</div>
+[% END %]
+
+<div class="card">
+  <h2>Run a scan</h2>
+  <form method="post" action="pillar.cgi">
+    <input type="hidden" name="action" value="scan">
+    <input type="hidden" name="token" value="[% csrf_token %]">
+    <div class="filters">
+      <label>Absolute path
+        <input class="mono" type="text" name="path" size="42" placeholder="/home/user/public_html" value="[% scan_path %]">
+      </label>
+      <label>Mode
+        <select name="mode">
+          <option value="detect-only">detect-only (log only)</option>
+          <option value="active">active (remediate)</option>
+        </select>
+      </label>
+      <button class="primary" type="submit">Start scan</button>
+    </div>
+  </form>
+  <p class="note" style="color:#656d76;font-size:.8rem;margin:.4rem 0 0">
+    Scans run synchronously and can take a while on large trees. Start with a single account's
+    <code>public_html</code> before scanning <code>/home</code>.
+  </p>
+</div>
+
+<div class="card">
+  <h2>Findings <span class="hint">&mdash; [% row_count %] shown</span></h2>
+
+  [% IF !load_ok %]
+  <div class="notice bad">[% load_error %]</div>
+  [% END %]
+
+  <form method="get" action="pillar.cgi">
+    <input type="hidden" name="action" value="findings">
+    <input type="hidden" name="token" value="[% csrf_token %]">
+    <div class="filters">
+      <label>Verdict
+        <select name="verdict">
+          <option value="">any</option>
+          <option value="malicious">malicious</option>
+          <option value="suspicious">suspicious</option>
+          <option value="clean">clean</option>
+        </select>
+      </label>
+      <label>Limit
+        <input type="number" name="limit" min="1" max="500" value="[% filter_limit %]">
+      </label>
+      <button type="submit">Apply</button>
+    </div>
+  </form>
+
+  [% IF row_count == 0 %]
+  <div class="empty">No findings recorded.</div>
+  [% ELSE %]
+  <table>
+    <thead>
+      <tr>
+        <th>Time (UTC)</th>
+        <th>Path</th>
+        <th>Verdict</th>
+        <th>Reasons</th>
+        <th>SHA-256</th>
+        <th>Scan</th>
+      </tr>
+    </thead>
+    <tbody>
+      [% FOREACH row IN rows %]
+      <tr>
+        <td class="mono">[% row.ts %]</td>
+        <td class="path">[% row.path %]</td>
+        <td><span class="pill [% row.verdict_class %]">[% row.verdict %]</span></td>
+        <td class="reasons">[% row.reasons %]</td>
+        <td class="mono" title="[% row.sha256_full %]">[% row.sha256 %]</td>
+        <td class="mono">[% row.scan_type %]</td>
+      </tr>
+      [% END %]
+    </tbody>
+  </table>
+  [% END %]
+</div>
+
+<footer class="foot">
+  Pillar WHM plugin v[% version %] &middot; agent <code>[% agent_url %]</code>
+</footer>
+
+</main>
+</body>
+</html>

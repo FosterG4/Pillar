@@ -1,0 +1,88 @@
+[% INCLUDE header.tmpl %]
+
+[% IF !load_ok %]
+<div class="notice bad">[% load_error %]</div>
+[% END %]
+
+<div class="card">
+  <h2>Indicator counts <span class="hint">&mdash; [% count_total %] total</span></h2>
+  [% IF count_total == 0 %]
+  <div class="empty">No indicators cached yet. Run <code>pillar intel sync</code> on the agent host.</div>
+  [% ELSE %]
+  <table>
+    <thead>
+      <tr><th>Indicator type</th><th class="num">Count</th></tr>
+    </thead>
+    <tbody>
+      [% FOREACH pair IN counts %]
+      <tr>
+        <td class="mono">[% pair.key %]</td>
+        <td class="num">[% pair.value %]</td>
+      </tr>
+      [% END %]
+    </tbody>
+  </table>
+  [% END %]
+</div>
+
+<div class="card">
+  <h2>Feed sync state</h2>
+  [% IF feed_count == 0 %]
+  <div class="empty">No feed has been synced yet.</div>
+  [% ELSE %]
+  <table>
+    <thead>
+      <tr><th>Feed</th><th class="num">Items</th><th>Last sync (UTC)</th></tr>
+    </thead>
+    <tbody>
+      [% FOREACH feed IN feeds %]
+      <tr>
+        <td class="mono">[% feed.feed %]</td>
+        <td class="num">[% feed.items %]</td>
+        <td class="mono">[% feed.last_sync %]</td>
+      </tr>
+      [% END %]
+    </tbody>
+  </table>
+  [% END %]
+</div>
+
+<div class="card">
+  <h2>Downloaded artifacts</h2>
+  [% IF artifact_count == 0 %]
+  <div class="empty">No rule or signature artifacts have been downloaded.</div>
+  [% ELSE %]
+  <table>
+    <thead>
+      <tr>
+        <th>Feed</th>
+        <th>Path</th>
+        <th class="num">Size</th>
+        <th class="num">Items</th>
+        <th>Fetched (UTC)</th>
+        <th>SHA-256</th>
+      </tr>
+    </thead>
+    <tbody>
+      [% FOREACH art IN artifacts %]
+      <tr>
+        <td class="mono">[% art.feed %]</td>
+        <td class="path">[% art.path %]</td>
+        <td class="num">[% art.size %]</td>
+        <td class="num">[% art.items %]</td>
+        <td class="mono">[% art.fetched_at %]</td>
+        <td class="mono">[% art.sha256 %]</td>
+      </tr>
+      [% END %]
+    </tbody>
+  </table>
+  [% END %]
+</div>
+
+<footer class="foot">
+  Pillar WHM plugin v[% version %] &middot; agent <code>[% agent_url %]</code>
+</footer>
+
+</main>
+</body>
+</html>

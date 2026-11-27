@@ -1,0 +1,116 @@
+# Pillar — Copilot repository instructions
+
+Pillar is a self-hosted **antimalware + WAF platform for cPanel hosting
+servers**. Read `AGENTS.md` for the full multi-agent workflow; this file is the
+short version that applies to every task.
+
+## Layout
+
+| Layer | Language | Path |
+|---|---|---|
+| Agent (scanner, intel, remediation, REST API) | Python 3.11+ | `pillar/` |
+| ML detection (supervised + per-site baseline) | Python | `pillar/waf/ml/` |
+| WAF PHP sensor | PHP 7.4+/8.x | `waf/php-sensor/` |
+| WAF C Zend extension | C | `waf/ext/` |
+| cPanel/WHM plugins | Perl | `cpanel/` |
+| Packaging (systemd, RPM, DEB) | shell | `deploy/` |
+| Tests | pytest / phpt / Perl | `tests/`, `waf/ext/tests/`, `cpanel/*/tests/` |
+
+## Build and test
+
+```powershell
+# Python gate — must be green before any task is considered done
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m mypy pillar
+```
+
+```powershell
+# PHP sensor (32 cases, must pass on 8.1/8.2/8.3/8.4)
+docker run --rm -v D:\project\Pillar\waf\php-sensor:/src -w /src php:8.3-cli php test-sensor.php
+
+# C extension (11 phpt cases)
+docker run --rm -v D:\project\Pillar\waf\ext:/src:ro -w /tmp php:8.3-cli bash -c `
+  "apt-get update -qq && apt-get install -y -qq libpcre2-dev && mkdir -p /b && `
+   cp /src/pillar_waf.c /src/php_pillar_waf.h /src/config.m4 /src/rules.sample.txt /b/ && `
+   cp -r /src/tests /b/ && cd /b && phpize && ./configure --enable-pillar_waf && `
+   make -j4 && NO_INTERACTION=1 make test TESTS='-q'"
+
+# Perl plugins
+perl -c cpanel/whm-plugin/whostmgr/docroot/cgi/addon_pillar/Pillar.pm
+perl -c cpanel/user-plugin/cpanel/addon_pillar/PillarUser.pm
+perl cpanel/whm-plugin/tests/test_pillar_pm.pl
+```
+
+## Non-negotiable rules
+
+1. **Fail-open on the request path, fail-closed on the control plane.** A WAF
+   must never take a site down. An API that can restore quarantined malware must
+   never run unauthenticated.
+2. **Never log, render, or commit a secret.** Keys live in `.env` (gitignored)
+   and `/etc/pillar/pillar.env` (chmod 600). `.env.example` holds empty
+   placeholders only. Use `SecretStr` and `redact()`.
+3. **No real malware in the repo or CI.** EICAR and synthetic samples only.
+   Windows Defender quarantines synthetic webshells written to disk — use
+   in-memory `scan_data()` for YARA tests.
+4. **Use `tmp_path` for all state.** Never touch the real `~/.pillar`.
+5. **Phase-gated work.** Do not start Phase N+1 until Phase N is integrated and
+   the gate is green.
+
+## Language conventions
+
+### Python
+- `from __future__ import annotations` in every module.
+- Full type hints; `mypy` runs with `check_untyped_defs = true`.
+- Ruff: line-length 100, rules `E,F,W,I,UP,B` (`E501` ignored).
+- `Depends()` in FastAPI argument defaults is allowed (`per-file-ignores`).
+
+### PHP
+- **No mbstring** — some builds lack it. Use `strlen`/`substr`.
+- Wrap every function in `if (!function_exists('name'))` so re-inclusion is safe.
+- Escape `/` when wrapping a PCRE pattern in `//` delimiters.
+- Every path wrapped in `try/catch`; the sensor must never fatal.
+
+### C
+- Public PCRE2 API only (`pcre2_compile`, `pcre2_match`, link `-lpcre2-8`).
+- `ZEND_ARG_TYPE_INFO(0, ...)` — the first argument is the **by-reference**
+  flag; `1` breaks plain string arguments.
+- Register INI entries with `PHP_INI_ALL` when tests need `ini_set()`.
+- Diagnostics go to `php_log_err()`, never into the response body.
+
+### Perl (cPanel plugins)
+- `use strict; use warnings;` always.
+- `HTTP::Tiny` and `JSON::PP` are core — add no CPAN dependencies.
+- Never trust the agent's filtering: re-check `owner` and path containment
+  client-side (`assert_own_path`).
+- Escape everything rendered into a template.
+
+## Multi-agent workflow
+
+This project is built phase by phase with **parallel agents on disjoint file
+scopes**. When delegating:
+
+- State the exact file scope, including what the agent must **not** touch.
+- Paste the real interface signatures the agent must use.
+- End the prompt with the exact validation commands and require their output.
+- Cap iterations and forbid open-ended exploration.
+- **Verify the output yourself** — agents get interrupted and leave partial work.
+
+See `AGENTS.md` for the full workflow, including a real example of an agent that
+wrote 72 probe scripts and zero C code.
+
+## Key design notes
+
+- **Intel feeds**: MalwareBazaar exports use the auth key **in the URL path**,
+  not a header. YARAify's real bundle is `/yarahub/yaraify-rules.zip` (the
+  documented `/download/` path serves HTML). URLhaus `/downloads/*` returns 410;
+  it moved to `urlhaus-api.abuse.ch/v2/files/exports/<key>/...`.
+- **YARA**: the built-in PHP/webshell rules are always merged with any external
+  pack — the public YARAify pack is Windows-PE malware and would otherwise
+  replace the rules that matter on a hosting server.
+- **ML**: two models, mirroring open-appsec. Supervised = logistic regression
+  over signed-hashed n-grams (JSON weights). Unsupervised = per-site Welford
+  statistics with robust z-score scoring. Pure Python, no numpy. An untrained
+  model scores 0.0, not 0.5. See `docs/ml-model.md`.
+- **cPanel FPM**: `php_admin_value[<unknown>]` kills the worker at startup and
+  Apache returns **404**, not 500. Only real INI names belong in a pool file.

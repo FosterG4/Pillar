@@ -1,0 +1,44 @@
+<div class="panel">
+  <h2>Account: <span class="mono">[% user %]</span></h2>
+  <p class="muted">Everything on this page belongs to your account only.</p>
+</div>
+
+<div class="cards">
+  <div class="card bad">
+    <div class="n">[% malicious %]</div>
+    <div class="l">Malicious findings</div>
+  </div>
+  <div class="card warn">
+    <div class="n">[% suspicious %]</div>
+    <div class="l">Suspicious findings</div>
+  </div>
+  <div class="card">
+    <div class="n">[% quarantine_count %]</div>
+    <div class="l">Quarantined files</div>
+  </div>
+</div>
+
+<div class="panel">
+  <h2>Scan your files</h2>
+  <form method="post" action="?action=scan">
+    <input type="hidden" name="token" value="[% token %]">
+    <div class="row">
+      <input type="text" name="path" size="48" placeholder="/home/[% user %]/public_html">
+      <select name="mode">
+        <option value="detect-only">Detect only</option>
+        <option value="active">Detect and quarantine</option>
+      </select>
+      <button type="submit">Scan now</button>
+    </div>
+    <p class="muted">Only paths inside your home directory can be scanned.</p>
+  </form>
+</div>
+
+<div class="panel">
+  <h2>What to do next</h2>
+  <ul class="muted">
+    <li>Review <a href="?action=findings">your findings</a> for anything flagged malicious.</li>
+    <li>Check <a href="?action=quarantine">quarantine</a> — files there are disabled and can be restored.</li>
+    <li>Look at <a href="?action=waf">WAF blocks</a> to see attacks against your domains.</li>
+  </ul>
+</div>

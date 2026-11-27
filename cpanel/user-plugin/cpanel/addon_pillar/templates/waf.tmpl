@@ -1,0 +1,41 @@
+<div class="panel">
+  <h2>WAF blocks[% IF vhost %] for <span class="mono">[% vhost %]</span>[% END %] ([% count %])</h2>
+
+[% IF domains.size %]
+  <form method="get" action="">
+    <input type="hidden" name="action" value="waf">
+    <div class="row">
+      <label for="vhost" class="muted">Domain</label>
+      <select id="vhost" name="vhost" onchange="this.form.submit()">
+[% FOREACH d IN domains %]
+        <option value="[% d.name %]"[% d.sel %]>[% d.name %]</option>
+[% END %]
+      </select>
+    </div>
+  </form>
+[% END %]
+
+[% IF ok %]
+[% IF count == 0 %]
+  <p class="empty">No attacks blocked against this domain.</p>
+[% ELSE %]
+  <table>
+    <thead>
+      <tr><th>When</th><th>Client IP</th><th>Rule</th><th>Action</th></tr>
+    </thead>
+    <tbody>
+[% FOREACH row IN rows %]
+      <tr>
+        <td class="mono">[% row.ts %]</td>
+        <td class="mono">[% row.ip %]</td>
+        <td class="mono">[% row.rule %]</td>
+        <td><span class="tag [% row.cls %]">[% row.action %]</span></td>
+      </tr>
+[% END %]
+    </tbody>
+  </table>
+[% END %]
+[% ELSE %]
+  <p class="banner bad">Could not load WAF events: [% error %]</p>
+[% END %]
+</div>

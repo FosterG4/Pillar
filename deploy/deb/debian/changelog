@@ -1,0 +1,10 @@
+pillar (0.1.0-1) unstable; urgency=medium
+
+  * Initial release.
+  * Agent: intel sync (MalwareBazaar, OTX, YARAify, URLhaus), scanner
+    (hash + YARA + heuristics), quarantine vault, findings DB.
+  * WAF: rule engine, PHP sensor, C extension, dual-model ML detection.
+  * Packaging: systemd units (intel timer, local REST API, real-time
+    watcher), logrotate, tmpfiles.
+
+ -- Pillar Maintainers <maintainers@pillar.invalid>  Thu, 27 Nov 2026 12:00:00 +0000

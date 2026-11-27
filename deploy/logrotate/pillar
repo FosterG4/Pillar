@@ -1,0 +1,15 @@
+/var/log/pillar/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 pillar pillar
+    sharedscripts
+    postrotate
+        # The services log to the journal; this only covers files written by
+        # the watcher/API when PILLAR_LOG_DIR is pointed at /var/log/pillar.
+        /bin/systemctl try-reload-or-restart pillar-api.service >/dev/null 2>&1 || true
+    endscript
+}

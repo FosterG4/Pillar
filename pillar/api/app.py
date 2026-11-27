@@ -1,0 +1,511 @@
+"""FastAPI application for the Pillar agent.
+
+Serves the cPanel/WHM plugins and the PHP sensor. Every endpoint except
+``/health`` requires a bearer token; the app refuses to serve at all when no
+token is configured.
+
+Design rules:
+
+* **Fail-open on the request path.** ``/waf/inspect`` is called by the PHP
+  sensor on every request. If the detector is unavailable it returns
+  ``action=allow, degraded=true`` with HTTP 200 — never a 500.
+* **Fail-closed on the control plane.** ``/scan``, ``/quarantine/*`` and the
+  policy endpoints require auth and reject paths outside the allowlist.
+* **No internal leakage.** Unhandled exceptions become a generic 500; the
+  traceback goes to the log only.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
+
+from pillar import __version__
+from pillar.api import deps
+from pillar.api.auth import require_token
+from pillar.api.deps import AppState, PathNotAllowed, resolve_scan_path
+from pillar.api.schemas import (
+    BaselineInfoModel,
+    FindingModel,
+    FindingsResponse,
+    HealthResponse,
+    IntelFeedFileModel,
+    IntelResponse,
+    IntelSyncStateModel,
+    MlStatusResponse,
+    MlThresholdsModel,
+    QuarantineRecordModel,
+    QuarantineResponse,
+    RestoreResponse,
+    ScanRequest,
+    ScanResponse,
+    ScanResultModel,
+    StatusResponse,
+    WafEventModel,
+    WafEventsResponse,
+    WafInspectRequest,
+    WafInspectResponse,
+    WafObserveRequest,
+    WafObserveResponse,
+    WafSignalModel,
+)
+from pillar.config import Settings, load_settings
+from pillar.logging_setup import get_logger, setup_logging
+
+log = get_logger(__name__)
+
+DESCRIPTION = """
+Pillar agent API — antimalware and WAF control plane for cPanel servers.
+
+* **Scan** files and directories for malware (hash, YARA, heuristics).
+* **Findings** and **quarantine** management with restore.
+* **Threat intel** feed status.
+* **WAF** inspection backed by deterministic rules plus two machine-learning
+  models (an offline-trained supervised classifier and a per-site behavioural
+  baseline).
+
+All endpoints except `/health` require `Authorization: Bearer <token>`.
+"""
+
+
+def _state(request: Request) -> AppState:
+    return deps.get_state(request)
+
+
+def _require_db(state: AppState) -> None:
+    if state.db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="findings database is unavailable",
+        )
+
+
+def _require_scanner(state: AppState) -> None:
+    if state.scanner is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="scanner is unavailable",
+        )
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Build the FastAPI application. Tests pass their own ``Settings``."""
+    resolved = settings or load_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        setup_logging(resolved)
+        if not resolved.api_token.get_secret_value():
+            # Refuse to run an unauthenticated security control plane.
+            raise RuntimeError(
+                "PILLAR_API_TOKEN is not set; refusing to start the API. "
+                "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
+            )
+        app.state.pillar = deps.build_state(resolved)
+        log.info("pillar API started on %s:%s", resolved.api_host, resolved.api_port)
+        try:
+            yield
+        finally:
+            state: AppState = app.state.pillar
+            if state.cache is not None:
+                state.cache.close()
+            if state.db is not None:
+                state.db.close()
+            log.info("pillar API stopped")
+
+    app = FastAPI(
+        title="Pillar Agent API",
+        version=__version__,
+        description=DESCRIPTION,
+        lifespan=lifespan,
+        docs_url="/docs",
+        redoc_url=None,
+    )
+
+    # --- error handling -------------------------------------------------
+
+    @app.exception_handler(PathNotAllowed)
+    async def _path_not_allowed(_request: Request, exc: PathNotAllowed) -> JSONResponse:
+        return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+    @app.exception_handler(Exception)
+    async def _unhandled(_request: Request, exc: Exception) -> JSONResponse:
+        log.exception("unhandled API error: %s", exc)
+        return JSONResponse(status_code=500, content={"detail": "internal error"})
+
+    # --- health (no auth) -----------------------------------------------
+
+    @app.get("/health", response_model=HealthResponse, tags=["health"])
+    async def health(request: Request) -> HealthResponse:
+        """Liveness probe. Served without authentication."""
+        state = _state(request)
+        return HealthResponse(
+            version=__version__,
+            uptime_seconds=round(state.uptime_seconds, 3),
+            components={
+                "yara": state.yara_available,
+                "ml": state.ml_available,
+                "intel": state.cache is not None,
+            },
+        )
+
+    # --- status ---------------------------------------------------------
+
+    @app.get(
+        "/status",
+        response_model=StatusResponse,
+        tags=["status"],
+        dependencies=[Depends(require_token)],
+    )
+    async def get_status(request: Request) -> StatusResponse:
+        """Aggregate findings, intel and ML status."""
+        state = _state(request)
+        findings = {"clean": 0, "suspicious": 0, "malicious": 0}
+        if state.db is not None:
+            recent = state.db.recent_findings(limit=10_000)
+            for row in recent:
+                key = str(row["verdict"])
+                findings[key] = findings.get(key, 0) + 1
+
+        return StatusResponse(
+            version=__version__,
+            uptime_seconds=round(state.uptime_seconds, 3),
+            mode=state.settings.mode,
+            components={
+                "yara": state.yara_available,
+                "ml": state.ml_available,
+                "intel": state.cache is not None,
+            },
+            findings=findings,
+            intel=_intel_payload(state),
+            ml=_ml_status(state),
+        )
+
+    # --- scan -----------------------------------------------------------
+
+    @app.post(
+        "/scan",
+        response_model=ScanResponse,
+        tags=["scan"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_scan(request: Request, body: ScanRequest) -> ScanResponse:
+        """Scan a file or directory. The path must resolve inside an allowed root."""
+        state = _state(request)
+        _require_scanner(state)
+        assert state.scanner is not None  # for type checkers
+
+        target = resolve_scan_path(body.path)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"path does not exist: {target}")
+
+        started = time.monotonic()
+        if target.is_file():
+            results = [state.scanner.scan_file(target)]
+        else:
+            results = list(state.scanner.scan_tree(target))
+
+        counts = {"clean": 0, "suspicious": 0, "malicious": 0}
+        models: list[ScanResultModel] = []
+        for result in results:
+            counts[result.verdict.value] = counts.get(result.verdict.value, 0) + 1
+            models.append(
+                ScanResultModel(
+                    path=str(result.path),
+                    verdict=result.verdict.value,
+                    reasons=list(result.reasons),
+                    yara_rules=list(result.yara_rules),
+                    heuristic_hits=list(getattr(result, "heuristic_hits", []) or []),
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
+            )
+
+        return ScanResponse(
+            path=str(target),
+            mode=body.mode,
+            scanned=len(results),
+            counts=counts,
+            results=models,
+        )
+
+    # --- findings -------------------------------------------------------
+
+    @app.get(
+        "/findings",
+        response_model=FindingsResponse,
+        tags=["findings"],
+        dependencies=[Depends(require_token)],
+    )
+    async def get_findings(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=1000),
+        verdict: str | None = Query(default=None),
+    ) -> FindingsResponse:
+        """Recent scan findings, newest first."""
+        state = _state(request)
+        _require_db(state)
+        assert state.db is not None
+        rows = state.db.recent_findings(limit=limit, verdict=verdict)
+        return FindingsResponse(
+            count=len(rows),
+            findings=[FindingModel(**row) for row in rows],
+        )
+
+    # --- quarantine -----------------------------------------------------
+
+    @app.get(
+        "/quarantine",
+        response_model=QuarantineResponse,
+        tags=["quarantine"],
+        dependencies=[Depends(require_token)],
+    )
+    async def get_quarantine(
+        request: Request,
+        include_restored: bool = Query(default=False),
+    ) -> QuarantineResponse:
+        """Quarantined files, optionally including already-restored records."""
+        state = _state(request)
+        _require_db(state)
+        assert state.db is not None
+        records = state.db.list_quarantine_records(include_restored=include_restored)
+        return QuarantineResponse(
+            count=len(records),
+            records=[
+                QuarantineRecordModel(
+                    id=r.id,
+                    original_path=r.original_path,
+                    quarantine_path=r.quarantine_path,
+                    sha256=r.sha256,
+                    verdict=r.verdict,
+                    reasons=list(r.reasons),
+                    owner=r.owner,
+                    quarantined_at=r.quarantined_at,
+                    restored_at=r.restored_at,
+                )
+                for r in records
+            ],
+        )
+
+    @app.post(
+        "/quarantine/{record_id}/restore",
+        response_model=RestoreResponse,
+        tags=["quarantine"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_restore(request: Request, record_id: str) -> RestoreResponse:
+        """Restore a quarantined file to its original location."""
+        state = _state(request)
+        if state.vault is None:
+            raise HTTPException(status_code=503, detail="quarantine vault is unavailable")
+        try:
+            restored = state.vault.restore(record_id)
+        except KeyError:
+            raise HTTPException(
+                status_code=404, detail=f"unknown quarantine record: {record_id}"
+            ) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+        return RestoreResponse(record_id=record_id, restored_to=str(restored))
+
+    # --- intel ----------------------------------------------------------
+
+    @app.get(
+        "/intel",
+        response_model=IntelResponse,
+        tags=["intel"],
+        dependencies=[Depends(require_token)],
+    )
+    async def get_intel(request: Request) -> IntelResponse:
+        """Threat intel feed state and downloaded artifacts."""
+        state = _state(request)
+        if state.cache is None:
+            raise HTTPException(status_code=503, detail="intel cache is unavailable")
+        return _intel_payload(state)
+
+    # --- WAF ------------------------------------------------------------
+
+    @app.get(
+        "/waf/events",
+        response_model=WafEventsResponse,
+        tags=["waf"],
+        dependencies=[Depends(require_token)],
+    )
+    async def get_waf_events(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> WafEventsResponse:
+        """Recent WAF events."""
+        state = _state(request)
+        _require_db(state)
+        assert state.db is not None
+        rows = state.db.recent_waf_events(limit=limit)
+        return WafEventsResponse(
+            count=len(rows),
+            events=[WafEventModel(**row) for row in rows],
+        )
+
+    @app.post(
+        "/waf/inspect",
+        response_model=WafInspectResponse,
+        tags=["waf"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_waf_inspect(request: Request, body: WafInspectRequest) -> WafInspectResponse:
+        """Score a request with rules plus both ML models.
+
+        Called by the PHP sensor on the request path, so this endpoint never
+        fails: an unavailable detector yields ``allow`` with ``degraded=true``.
+        """
+        state = _state(request)
+        if state.detector is None:
+            return WafInspectResponse(
+                action="allow",
+                score=0.0,
+                blocked=False,
+                signals=[],
+                explain="allow (score 0.00): detector unavailable",
+                degraded=True,
+            )
+        try:
+            detection = state.detector.inspect(
+                dict(body.params), user_agent=body.user_agent
+            )
+        except Exception:
+            log.exception("detector failed; allowing the request")
+            return WafInspectResponse(
+                action="allow",
+                score=0.0,
+                blocked=False,
+                signals=[],
+                explain="allow (score 0.00): detector error",
+                degraded=True,
+            )
+
+        signals = [
+            WafSignalModel(kind=s.kind, name=s.name, score=round(s.score, 4), detail=s.detail)
+            for s in sorted(detection.signals, key=lambda s: s.score, reverse=True)
+        ]
+        return WafInspectResponse(
+            action=detection.action.value,
+            score=round(detection.score, 4),
+            blocked=detection.blocked,
+            signals=signals,
+            explain=detection.explain(),
+            degraded=False,
+        )
+
+    @app.post(
+        "/waf/observe",
+        response_model=WafObserveResponse,
+        tags=["waf"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_waf_observe(request: Request, body: WafObserveRequest) -> WafObserveResponse:
+        """Feed a request the operator considers benign into the site baseline."""
+        from pillar.waf.ml.baseline import BaselineStore
+
+        state = _state(request)
+        store = BaselineStore(state.settings.resolved_ml_baseline_dir)
+        baseline = store.get(body.site)
+        for name, value in body.params.items():
+            baseline.observe(name, value)
+        store.save_all()
+
+        stats = baseline.stats()
+        return WafObserveResponse(
+            site=body.site,
+            observed=len(body.params),
+            ready=baseline.is_ready,
+            observations=int(stats.get("observations", 0)),
+        )
+
+    # --- ML -------------------------------------------------------------
+
+    @app.get(
+        "/ml/status",
+        response_model=MlStatusResponse,
+        tags=["ml"],
+        dependencies=[Depends(require_token)],
+    )
+    async def get_ml_status(request: Request) -> MlStatusResponse:
+        """Supervised model metadata, thresholds and baseline sites."""
+        return _ml_status(_state(request))
+
+    return app
+
+
+def _intel_payload(state: AppState) -> IntelResponse:
+    """Build the intel payload, tolerating a missing cache."""
+    if state.cache is None:
+        return IntelResponse(counts={}, sync_state=[], feed_files=[])
+
+    sync_state = [
+        IntelSyncStateModel(feed=feed, last_sync=last_sync, items=items)
+        for feed, (last_sync, items) in state.cache.sync_state().items()
+    ]
+    feed_files: list[IntelFeedFileModel] = []
+    for name in ("yaraify_rules", "urlhaus_clamav", "urlhaus_urls"):
+        record = state.cache.feed_file(name)
+        if record is not None:
+            feed_files.append(
+                IntelFeedFileModel(
+                    feed=str(record["feed"]),
+                    path=str(record["path"]),
+                    sha256=str(record["sha256"]),
+                    size=int(str(record["size"])),
+                    items=int(str(record["items"])),
+                    fetched_at=int(str(record["fetched_at"])),
+                )
+            )
+    return IntelResponse(
+        counts=state.cache.counts_by_source(),
+        sync_state=sync_state,
+        feed_files=feed_files,
+    )
+
+
+def _ml_status(state: AppState) -> MlStatusResponse:
+    """Build the ML status payload, tolerating a missing model or directory."""
+    from pillar.waf.ml.baseline import BaselineStore
+    from pillar.waf.ml.supervised import load_or_seed
+
+    settings = state.settings
+    try:
+        model = load_or_seed(settings.resolved_ml_model_path)
+        supervised = model.metadata
+    except Exception:
+        log.exception("failed to load the supervised model for status")
+        supervised = {}
+
+    sites: list[str] = []
+    try:
+        store = BaselineStore(settings.resolved_ml_baseline_dir)
+        store.load_all()
+        sites = store.site_ids()
+    except Exception:
+        log.exception("failed to load baselines for status")
+
+    return MlStatusResponse(
+        enabled=settings.ml_enabled,
+        thresholds=MlThresholdsModel(
+            supervised_block=settings.ml_supervised_block,
+            supervised_log=settings.ml_supervised_log,
+            baseline_block=settings.ml_baseline_block,
+            baseline_log=settings.ml_baseline_log,
+            require_agreement=settings.ml_require_agreement,
+        ),
+        supervised=supervised,
+        model_path=str(settings.resolved_ml_model_path),
+        baselines=BaselineInfoModel(dir=str(settings.resolved_ml_baseline_dir), sites=sites),
+    )
+
+
+#: Module-level app for ``uvicorn pillar.api.app:app``. The token check happens
+#: in the lifespan handler, so importing this module never raises.
+app = create_app()

@@ -360,6 +360,130 @@ pillar_test_case('Inspect survives weird input without fatal', ['PILLAR_WAF_MODE
     return is_array($hits); // must not throw/fatal
 });
 
+/* ------------------------------------------------------------------ */
+/* Case 21: ML disabled without a token (opt-in)                       */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML unavailable without an API token', ['PILLAR_WAF_ML' => '1', 'PILLAR_API_TOKEN' => ''], function (): bool {
+    return pillar_waf_ml_available() === false;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 22: ML available with a token                                  */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML available when enabled and token set', ['PILLAR_WAF_ML' => '1', 'PILLAR_API_TOKEN' => 'test-token'], function (): bool {
+    return pillar_waf_ml_available() === true;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 23: ML can be switched off entirely                            */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML disabled by PILLAR_WAF_ML=0', ['PILLAR_WAF_ML' => '0', 'PILLAR_API_TOKEN' => 'test-token'], function (): bool {
+    return pillar_waf_ml_available() === false;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 24: unreachable agent fails open (allow, degraded)             */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML fails open when the agent is unreachable', [
+    'PILLAR_WAF_ML' => '1',
+    'PILLAR_API_TOKEN' => 'test-token',
+    'PILLAR_AGENT_URL' => 'http://127.0.0.1:1',   // nothing listens here
+    'PILLAR_WAF_ML_TIMEOUT_MS' => '50',
+], function (): bool {
+    $v = pillar_waf_ml_inspect(['q' => "1' UNION SELECT password FROM users--"]);
+    return $v['action'] === 'allow' && $v['degraded'] === true && $v['score'] === 0.0;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 25: ML never blocks in monitor mode                            */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML verdict cannot block in monitor mode', ['PILLAR_WAF_MODE' => 'monitor'], function (): bool {
+    $verdict = ['action' => 'block', 'score' => 0.99, 'signals' => [], 'degraded' => false];
+    return pillar_waf_ml_should_block($verdict) === false;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 26: ML blocks in block mode when the agent says block          */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML verdict blocks in block mode', ['PILLAR_WAF_MODE' => 'block', 'PILLAR_WAF_ML_BLOCK' => '1'], function (): bool {
+    $verdict = ['action' => 'block', 'score' => 0.99, 'signals' => [], 'degraded' => false];
+    return pillar_waf_ml_should_block($verdict) === true;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 27: ML blocking can be disabled while rules still block        */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML blocking disabled by PILLAR_WAF_ML_BLOCK=0', [
+    'PILLAR_WAF_MODE' => 'block',
+    'PILLAR_WAF_ML_BLOCK' => '0',
+], function (): bool {
+    $verdict = ['action' => 'block', 'score' => 0.99, 'signals' => [], 'degraded' => false];
+    return pillar_waf_ml_should_block($verdict) === false;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 28: ML allow verdict never blocks                              */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML allow verdict never blocks', ['PILLAR_WAF_MODE' => 'block'], function (): bool {
+    $verdict = ['action' => 'allow', 'score' => 0.1, 'signals' => [], 'degraded' => false];
+    return pillar_waf_ml_should_block($verdict) === false;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 29: site id is derived and sanitized                           */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('Site id derived from host and sanitized', ['PILLAR_WAF_SITE' => ''], function (): bool {
+    $_SERVER['SERVER_NAME'] = 'Shop.Example.COM';
+    $id = pillar_waf_site_id();
+    unset($_SERVER['SERVER_NAME']);
+    return $id === 'shop.example.com';
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 30: site id strips a port and hostile characters               */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('Site id strips port and hostile characters', ['PILLAR_WAF_SITE' => ''], function (): bool {
+    $_SERVER['SERVER_NAME'] = '';
+    $_SERVER['HTTP_HOST'] = 'evil/../site:8080';
+    $id = pillar_waf_site_id();
+    unset($_SERVER['HTTP_HOST']);
+    return $id === 'evil_site';
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 31: explicit site id wins                                      */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('Explicit PILLAR_WAF_SITE overrides the host', ['PILLAR_WAF_SITE' => 'my-site'], function (): bool {
+    $_SERVER['SERVER_NAME'] = 'ignored.example.com';
+    $id = pillar_waf_site_id();
+    unset($_SERVER['SERVER_NAME']);
+    return $id === 'my-site';
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 32: ML timeout is clamped to a sane range                      */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('ML timeout clamped to 10..2000 ms', [
+    'PILLAR_WAF_ML_TIMEOUT_MS' => '999999',
+], function (): bool {
+    $hi = pillar_waf_ml_timeout_ms();
+    pillar_test_env(['PILLAR_WAF_ML_TIMEOUT_MS' => '1']);
+    $lo = pillar_waf_ml_timeout_ms();
+    return $hi === 2000 && $lo === 10;
+});
+
 echo str_repeat('=', 60) . "\n";
 echo sprintf("Total: %d  Passed: %d  Failed: %d\n", $case_no, $case_no - $failures, $failures);
 

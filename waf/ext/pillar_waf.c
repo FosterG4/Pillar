@@ -123,6 +123,15 @@ static bool pillar_mode_is_block(void)
 PHP_INI_BEGIN()
     PHP_INI_ENTRY("pillar_waf.mode", "monitor", PHP_INI_ALL, OnUpdateMode)
     PHP_INI_ENTRY("pillar_waf.rules_path", "", PHP_INI_ALL, NULL)
+    /*
+     * ML scoring is delegated to the Pillar agent over HTTP: the supervised
+     * model is a 4096-dim logistic regression and the baseline keeps per-site
+     * Welford statistics, so reimplementing them in C would duplicate the
+     * model and drift from the Python implementation. The extension exposes
+     * the *decision* surface; the sensor performs the call.
+     */
+    PHP_INI_ENTRY("pillar_waf.ml_enabled", "1", PHP_INI_ALL, NULL)
+    PHP_INI_ENTRY("pillar_waf.ml_block", "1", PHP_INI_ALL, NULL)
 PHP_INI_END()
 
 /* ------------------------------------------------------------------ */
@@ -727,6 +736,60 @@ PHP_FUNCTION(pillar_waf_should_block)
     RETURN_FALSE;
 }
 
+/*
+ * pillar_waf_ml_should_block(array $verdict): bool
+ *
+ * The agent returns {"action": "allow"|"log"|"block", "score": float, ...}.
+ * This applies the local policy: block only when the extension is in block
+ * mode AND ML blocking is enabled AND the agent recommended blocking.
+ *
+ * Kept in C so the decision is identical whether the caller is the PHP sensor
+ * or a native caller, and so a malformed verdict can never block traffic.
+ */
+PHP_FUNCTION(pillar_waf_ml_should_block)
+{
+    zval *verdict = NULL;
+    zval *action;
+    bool ml_block;
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_ARRAY(verdict)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (!pillar_mode_is_block()) {
+        RETURN_FALSE;
+    }
+
+    ml_block = INI_STR("pillar_waf.ml_block") != NULL
+        && strcmp(INI_STR("pillar_waf.ml_block"), "0") != 0;
+    if (!ml_block) {
+        RETURN_FALSE;
+    }
+
+    action = zend_hash_str_find(Z_ARRVAL_P(verdict), "action", sizeof("action") - 1);
+    if (!action || Z_TYPE_P(action) != IS_STRING) {
+        RETURN_FALSE; /* malformed verdict: fail open */
+    }
+    RETURN_BOOL(strcmp(Z_STRVAL_P(action), "block") == 0);
+}
+
+/*
+ * pillar_waf_ml_enabled(): bool
+ *
+ * True when ML scoring is switched on. The sensor uses this to skip the agent
+ * round-trip entirely on sites that do not want ML.
+ */
+PHP_FUNCTION(pillar_waf_ml_enabled)
+{
+    const char *v;
+
+    if (zend_parse_parameters_none() == FAILURE) {
+        RETURN_THROWS();
+    }
+    v = INI_STR("pillar_waf.ml_enabled");
+    RETURN_BOOL(v != NULL && strcmp(v, "0") != 0);
+}
+
 PHP_FUNCTION(pillar_waf_block)
 {
     sapi_header_line ctr = {0};
@@ -838,6 +901,8 @@ PHP_MINFO_FUNCTION(pillar_waf)
     php_info_print_table_row(2, "rules skipped (malformed)", buf);
     php_info_print_table_row(2, "mode", INI_STR("pillar_waf.mode"));
     php_info_print_table_row(2, "rules_path", INI_STR("pillar_waf.rules_path"));
+    php_info_print_table_row(2, "ml_enabled", INI_STR("pillar_waf.ml_enabled"));
+    php_info_print_table_row(2, "ml_block", INI_STR("pillar_waf.ml_block"));
     php_info_print_table_end();
 }
 
@@ -852,6 +917,13 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_pillar_waf_should_block, 0, 1, _IS_BOOL, 0)
     ZEND_ARG_TYPE_INFO(0, hits, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_pillar_waf_ml_should_block, 0, 1, _IS_BOOL, 0)
+    ZEND_ARG_TYPE_INFO(0, verdict, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_pillar_waf_ml_enabled, 0, 0, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_pillar_waf_block, 0, 0, 0)
@@ -869,6 +941,8 @@ ZEND_END_ARG_INFO()
 static const zend_function_entry pillar_waf_functions[] = {
     PHP_FE(pillar_waf_inspect,      arginfo_pillar_waf_inspect)
     PHP_FE(pillar_waf_should_block, arginfo_pillar_waf_should_block)
+    PHP_FE(pillar_waf_ml_should_block, arginfo_pillar_waf_ml_should_block)
+    PHP_FE(pillar_waf_ml_enabled,   arginfo_pillar_waf_ml_enabled)
     PHP_FE(pillar_waf_block,        arginfo_pillar_waf_block)
     PHP_FE(pillar_waf_reload,       arginfo_pillar_waf_reload)
     PHP_FE(pillar_waf_rules_count,  arginfo_pillar_waf_rules_count)

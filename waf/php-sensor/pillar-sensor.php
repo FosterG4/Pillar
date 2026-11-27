@@ -137,6 +137,97 @@ function pillar_waf_upload_check_enabled(): bool
 }
 }
 
+if (!function_exists('pillar_waf_ml_enabled')) {
+function pillar_waf_ml_enabled(): bool
+{
+    return pillar_waf_truthy(pillar_waf_env('PILLAR_WAF_ML', '1'));
+}
+}
+
+if (!function_exists('pillar_waf_ml_timeout_ms')) {
+function pillar_waf_ml_timeout_ms(): int
+{
+    $v = (int) pillar_waf_env('PILLAR_WAF_ML_TIMEOUT_MS', '150');
+    if ($v < 10) {
+        $v = 10;
+    }
+    if ($v > 2000) {
+        $v = 2000;
+    }
+    return $v;
+}
+}
+
+if (!function_exists('pillar_waf_ml_token')) {
+function pillar_waf_ml_token(): string
+{
+    return (string) pillar_waf_env('PILLAR_API_TOKEN', '');
+}
+}
+
+if (!function_exists('pillar_waf_site_id')) {
+/**
+ * Site id for the per-site baseline: the vhost, falling back to the host
+ * header, then to a stable placeholder.
+ *
+ * A well-formed hostname is kept verbatim (lowercased, port stripped) so the
+ * id matches what an operator sees in `pillar waf ml status`. Anything that is
+ * not a plausible hostname is collapsed through
+ * `pillar_waf_sanitize_site_id`, which mirrors
+ * `pillar.waf.ml.baseline.sanitize_site_id`. The agent sanitizes again when it
+ * turns the id into a filename, so a hostile id cannot escape the baseline
+ * directory either way.
+ */
+function pillar_waf_site_id(): string
+{
+    $explicit = (string) pillar_waf_env('PILLAR_WAF_SITE', '');
+    if ($explicit !== '') {
+        return pillar_waf_normalize_site_id($explicit);
+    }
+    $host = (string) ($_SERVER['SERVER_NAME'] ?? '');
+    if ($host === '') {
+        $host = (string) ($_SERVER['HTTP_HOST'] ?? '');
+    }
+    $id = pillar_waf_normalize_site_id($host);
+    return $id !== '' ? $id : 'default';
+}
+}
+
+if (!function_exists('pillar_waf_normalize_site_id')) {
+/**
+ * Lowercase, strip a port, and keep the value only if it is a plausible
+ * hostname; otherwise fall back to the collapsed form.
+ */
+function pillar_waf_normalize_site_id(string $raw): string
+{
+    $host = strtolower(trim($raw));
+    $host = preg_replace('/:\d+$/', '', $host) ?? '';
+    if ($host === '') {
+        return '';
+    }
+    // A real hostname: labels of [a-z0-9-], dot-separated, no empty labels.
+    if (preg_match('/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/', $host) === 1) {
+        return strlen($host) > 253 ? substr($host, 0, 253) : $host;
+    }
+    return pillar_waf_sanitize_site_id($host);
+}
+}
+
+if (!function_exists('pillar_waf_sanitize_site_id')) {
+function pillar_waf_sanitize_site_id(string $site_id): string
+{
+    $cleaned = preg_replace('/[^A-Za-z0-9_-]+/', '_', $site_id) ?? '';
+    $cleaned = trim($cleaned, '_');
+    if ($cleaned === '') {
+        return 'site';
+    }
+    if (strlen($cleaned) > 128) {
+        $cleaned = substr($cleaned, 0, 128);
+    }
+    return $cleaned;
+}
+}
+
 /* -------------------------------------------------------------------------
  * Rules (precompiled, static)
  * ---------------------------------------------------------------------- */
@@ -325,6 +416,158 @@ function pillar_waf_agent_post(string $path, array $payload, int $timeout_ms): b
         ]);
         $resp = @file_get_contents($url, false, $ctx);
         return $resp !== false;
+    } catch (\Throwable $e) {
+        return false;
+    }
+}
+}
+
+/* -------------------------------------------------------------------------
+ * Machine-learning scoring (Phase 7)
+ *
+ * The Python agent owns the models; the sensor asks it for a verdict over the
+ * request parameters. This is a *bounded* call: a hard timeout, a single
+ * attempt, no retries, and any failure means "no ML signal" (fail-open).
+ *
+ * Why the agent and not in-process PHP: the supervised model is a 4096-dim
+ * logistic regression and the baseline keeps per-site Welford statistics.
+ * Reimplementing that in PHP would duplicate the model and drift from the
+ * Python implementation. The agent is local (127.0.0.1) and the call is
+ * skipped entirely when no token is configured.
+ * ---------------------------------------------------------------------- */
+
+if (!function_exists('pillar_waf_ml_available')) {
+/**
+ * ML scoring is opt-in: it needs an API token and must not be disabled.
+ */
+function pillar_waf_ml_available(): bool
+{
+    return pillar_waf_ml_enabled() && pillar_waf_ml_token() !== '';
+}
+}
+
+if (!function_exists('pillar_waf_ml_inspect')) {
+/**
+ * Ask the agent to score the request. Returns a normalized verdict:
+ *   ['action' => 'allow'|'log'|'block', 'score' => float,
+ *    'signals' => list<array{kind,name,score,detail}>, 'degraded' => bool]
+ *
+ * Never throws. On any failure returns action=allow, degraded=true.
+ *
+ * @param array<string, mixed> $params
+ * @return array<string, mixed>
+ */
+function pillar_waf_ml_inspect(array $params): array
+{
+    $fallback = ['action' => 'allow', 'score' => 0.0, 'signals' => [], 'degraded' => true];
+
+    try {
+        if (!pillar_waf_ml_available() || $params === []) {
+            return $fallback;
+        }
+
+        // Flatten to scalars: the agent scores strings, and nested arrays
+        // would only inflate the payload.
+        $flat = [];
+        foreach ($params as $name => $value) {
+            $vals = pillar_waf_flatten($value);
+            if ($vals === []) {
+                continue;
+            }
+            $flat[(string) $name] = $vals[0];
+            if (count($flat) >= 32) {
+                break; // bound the request size
+            }
+        }
+        if ($flat === []) {
+            return $fallback;
+        }
+
+        $payload = [
+            'params' => $flat,
+            'site' => pillar_waf_site_id(),
+            'user_agent' => (string) ($_SERVER['HTTP_USER_AGENT'] ?? ''),
+        ];
+
+        $url = pillar_waf_agent_url() . '/api/v1/waf/inspect';
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'POST',
+                'header' => "Content-Type: application/json\r\n"
+                    . 'Authorization: Bearer ' . pillar_waf_ml_token() . "\r\n"
+                    . "Connection: close\r\n",
+                'content' => pillar_waf_json($payload),
+                'timeout' => pillar_waf_ml_timeout_ms() / 1000,
+                'ignore_errors' => true,
+            ],
+        ]);
+
+        $raw = @file_get_contents($url, false, $ctx);
+        if ($raw === false || $raw === '') {
+            return $fallback;
+        }
+
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return $fallback;
+        }
+
+        $action = strtolower((string) ($data['action'] ?? 'allow'));
+        if (!in_array($action, ['allow', 'log', 'block'], true)) {
+            $action = 'allow';
+        }
+        $score = (float) ($data['score'] ?? 0.0);
+        if ($score < 0.0) {
+            $score = 0.0;
+        }
+        if ($score > 1.0) {
+            $score = 1.0;
+        }
+
+        $signals = [];
+        foreach ((array) ($data['signals'] ?? []) as $s) {
+            if (!is_array($s)) {
+                continue;
+            }
+            $signals[] = [
+                'kind' => (string) ($s['kind'] ?? ''),
+                'name' => (string) ($s['name'] ?? ''),
+                'score' => (float) ($s['score'] ?? 0.0),
+                'detail' => pillar_waf_sanitize((string) ($s['detail'] ?? ''), 120),
+            ];
+        }
+
+        return [
+            'action' => $action,
+            'score' => $score,
+            'signals' => $signals,
+            'degraded' => (bool) ($data['degraded'] ?? false),
+        ];
+    } catch (\Throwable $e) {
+        return $fallback;
+    }
+}
+}
+
+if (!function_exists('pillar_waf_ml_should_block')) {
+/**
+ * True only when mode=block AND the agent recommended blocking.
+ *
+ * ML blocking is gated separately from rule blocking: an operator can run
+ * rules in block mode while ML is still learning (or vice versa).
+ *
+ * @param array<string, mixed> $verdict
+ */
+function pillar_waf_ml_should_block(array $verdict): bool
+{
+    try {
+        if (pillar_waf_mode() !== 'block') {
+            return false;
+        }
+        if (!pillar_waf_truthy(pillar_waf_env('PILLAR_WAF_ML_BLOCK', '1'))) {
+            return false;
+        }
+        return ($verdict['action'] ?? 'allow') === 'block';
     } catch (\Throwable $e) {
         return false;
     }
@@ -619,6 +862,29 @@ function pillar_waf_autorun(): void
         }
 
         if (pillar_waf_should_block($all)) {
+            pillar_waf_block(); // exits in real mode
+        }
+
+        // Machine-learning pass. Only runs when no rule already blocked, so a
+        // deterministic hit never pays the agent round-trip.
+        $ml = pillar_waf_ml_inspect(array_merge($_GET, $_POST));
+        if ($ml['action'] !== 'allow') {
+            $top = $ml['signals'][0] ?? ['kind' => 'ml', 'name' => 'request'];
+            pillar_waf_log_event(
+                'PILLAR_ML_' . strtoupper((string) $top['kind']),
+                $ml['action'] === 'block' ? 'high' : 'medium',
+                $ml['action'],
+                (string) $top['name']
+            );
+            pillar_waf_agent_post('/api/v1/waf/event', [
+                'ip' => pillar_waf_client_ip(),
+                'rule' => 'PILLAR_ML_' . strtoupper((string) $top['kind']),
+                'severity' => $ml['action'] === 'block' ? 'high' : 'medium',
+                'uri' => (string) ($_SERVER['REQUEST_URI'] ?? ''),
+                'detail' => 'score=' . number_format((float) $ml['score'], 3),
+            ], 300);
+        }
+        if (pillar_waf_ml_should_block($ml)) {
             pillar_waf_block(); // exits in real mode
         }
 
