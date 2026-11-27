@@ -29,7 +29,7 @@ All commands below assume the packaged layout:
 
 | Mode | What it does | When to use |
 |---|---|---|
-| `detect-only` | Logs every finding. The executor runs as a **dry run**: it reports what it *would* do and changes nothing. | Default. First weeks on a new server, and permanently on accounts where a false positive is expensive. |
+| `detect-only` | Logs every finding. The policy engine returns `[log]` for every verdict, so nothing is moved. | Default. First weeks on a new server, and permanently on accounts where a false positive is expensive. |
 | `active` | Malicious verdicts trigger the full remediation action list. | After you have reviewed findings and are confident in the rules. |
 
 ### The action matrix
@@ -105,9 +105,9 @@ only.
 /opt/pillar/venv/bin/pillar scan /home/alice/public_html
 ```
 
-Output per non-clean file:
+Output per non-clean file (real output from `--mode active`):
 
-```
+```text
 [MALICIOUS ] /home/alice/public_html/wp-content/uploads/x.php
     - known-bad hash (sha256) in threat intel
     - YARA rule Webshell_PHP_Obfuscated_Eval
@@ -178,7 +178,7 @@ if the permissions were wrong.
 /opt/pillar/venv/bin/pillar quarantine list
 ```
 
-```
+```text
 [abcdef0123456789] /home/alice/public_html/x.php (malicious, 3f2a1b0c9d8e…)
 ```
 
@@ -195,7 +195,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 /opt/pillar/venv/bin/pillar quarantine restore abcdef0123456789
 ```
 
-```
+```text
 Restored to /home/alice/public_html/x.php
 ```
 
@@ -217,12 +217,12 @@ Restore is deliberately strict:
 > chown alice:alice /home/alice/public_html/x.php
 > ```
 >
-> See [troubleshooting.md](troubleshooting.md#restored-file-is-unreadable).
+> See [troubleshooting.md](troubleshooting.md#74-the-restored-file-is-unreadable).
 
 ### Retention
 
 Nothing prunes the vault. It grows until you prune it. See
-[§9 Routine maintenance](#9-routine-maintenance).
+[§9 Routine maintenance](#10-routine-maintenance).
 
 ---
 
@@ -242,7 +242,7 @@ Each event has `id`, `ts`, `client_ip`, `vhost`, `rule_id`, `action`, `detail`.
 > `/waf/event` endpoint for the sensor to post to. The table is therefore empty
 > unless something else populates it. The sensor's own JSON-lines log
 > (`PILLAR_WAF_LOG`) is the working event source today. See
-> [troubleshooting.md](troubleshooting.md#waf-events-are-always-empty).
+> [troubleshooting.md](troubleshooting.md#11-waf-events-are-always-empty).
 
 ### The sensor log
 
@@ -291,9 +291,14 @@ thresholds. Do rules first.
    ; one pool at a time
    php_admin_value[auto_prepend_file] = /home/alice/pillar/waf/php-sensor/pillar-sensor.php
    ```
-   ```bash
-   # then, for that vhost only
-   PILLAR_WAF_MODE=block
+
+   Then set the mode for that vhost. The sensor reads it from the process
+   environment (`getenv`, then `$_ENV`, then `$_SERVER`), so an FPM pool
+   `env[...]` entry is the reliable place:
+
+   ```ini
+   ; /opt/cpanel/ea-php83/root/etc/php-fpm.d/alice.conf
+   env[PILLAR_WAF_MODE] = block
    ```
 
    For the extension, `pillar_waf.mode=block` in that PHP version's
@@ -307,18 +312,21 @@ thresholds. Do rules first.
 ML has its own gates and must not be enabled at the same time as rule blocking
 on a site you have not baselined.
 
-1. **Make ML log-only.** Raise both block thresholds above `1.0` so they are
-   unreachable:
+1. **Make ML log-only.** Set both block thresholds to `1.0`:
 
    ```ini
-   PILLAR_ML_SUPERVISED_BLOCK=1.01
-   PILLAR_ML_BASELINE_BLOCK=1.01
+   PILLAR_ML_SUPERVISED_BLOCK=1.0
+   PILLAR_ML_BASELINE_BLOCK=1.0
    ```
 
    `Settings` validates `0.0 <= value <= 1.0`, so `1.01` is **rejected** at
-   startup. Use `1.0` instead — a score of exactly `1.0` is possible but rare,
-   and `>=` comparison means it would block. If you want a hard guarantee,
-   leave `PILLAR_ML_ENABLED=false` and use `pillar waf inspect` offline.
+   startup. `1.0` is the right value and it is a hard guarantee: the supervised
+   score is a sigmoid (strictly `< 1.0`) and the baseline score is
+   `1 - exp(-x)` (strictly `< 1.0`), so neither can ever reach `1.0`. ML can
+   still `log`; it cannot `block`.
+
+   If you want ML off entirely, set `PILLAR_ML_ENABLED=false` and use
+   `pillar waf inspect` offline.
 
 2. **Let the baseline learn.** Either feed it a corpus
    ([§7](#7-building-per-site-baselines)) or enable live learning:
@@ -381,22 +389,52 @@ jq -r 'select(.action=="monitor" and .rule_id=="PILLAR_SQLI") | .uri' \
   /var/log/pillar/waf.log | head
 ```
 
-Or ask the detector directly:
+Or ask the detector directly. `--rules-dir` is required to include the rule
+pass; without it the CLI loads no pack and you see ML signals only:
 
 ```bash
-/opt/pillar/venv/bin/pillar waf inspect --param q --value "the exact value"
+/opt/pillar/venv/bin/pillar waf inspect --rules-dir /usr/local/src/Pillar/waf/rules \
+  --param q --value "1' UNION SELECT x FROM y"
 ```
 
+```text
+block (score 1.00): rule:PILLAR-SQLI-UNION=1.00, supervised:request=0.92
+  rule       PILLAR-SQLI-UNION        1.000  high on GET:q
+  supervised request                  0.920  param q scored 0.920
+verdict: BLOCK
 ```
-log (score 0.50): rule:PILLAR-SQLI-UNION=0.50
-  rule       PILLAR-SQLI-UNION      0.500  high on GET:q
-verdict: LOG
+
+A `medium` or `low` rule hit alone does **not** produce `log`:
+
+```bash
+/opt/pillar/venv/bin/pillar waf inspect --rules-dir /usr/local/src/Pillar/waf/rules \
+  --param q --value "wp-login.php"
 ```
+
+```text
+allow (score 0.50): rule:PILLAR-ADMIN-WPPROBE=0.50
+  rule       PILLAR-ADMIN-WPPROBE     0.500  medium on UA:q
+verdict: ALLOW
+```
+
+`Detector._decide()` only returns `log` when an **ML** score crosses a log
+threshold. A non-high rule hit contributes a signal and raises the reported
+score, but on its own it neither blocks nor logs. The PHP sensor logs every hit
+it sees (including `medium` and `low`), so the sensor log is the better source
+for "what matched". The C extension does not log hits at all — it returns them
+to the caller.
 
 ### 6.2 Editing rule packs (Python engine)
 
-The agent loads every `*.json` pack from `pillar/waf/rules/` at startup. The
-shipped pack is `builtin.json` (21 rules). A pack is:
+> **The agent does not load a rule pack today.** `build_state()` points the
+> detector at `pillar/waf/rules/`, which does not exist; the shipped pack is at
+> `waf/rules/builtin.json` in the repository root. `Detector.from_paths()`
+> skips a missing directory silently, so `/waf/inspect` runs ML-only. See
+> [api.md](api.md#post-wafinspect). The section below describes the pack format
+> for when that path is fixed, and for `pillar waf inspect --rules-dir`.
+
+The agent loads every `*.json` pack from the directory it is given. The shipped
+pack is `waf/rules/builtin.json` (21 rules). A pack is:
 
 ```json
 {
@@ -432,17 +470,16 @@ To lower a rule's impact without deleting it, change `severity` from `high` to
 `medium`. It will still be logged but can no longer block.
 
 > **The agent's rule directory is `pillar/waf/rules/` inside the installed
-> package**, not `/var/lib/pillar`. Editing it means editing the venv's copy
-> (`/opt/pillar/venv/lib/python3.11/site-packages/pillar/waf/rules/`) and
-> restarting `pillar-api.service`. An upgrade overwrites it. There is no
-> supported override directory today.
+> package**, which does not exist in this repository — the shipped pack lives at
+> `waf/rules/builtin.json`. Until that path is corrected, editing a pack has no
+> effect on `/waf/inspect`. There is no supported override directory today.
 
 ### 6.3 Editing the C extension rules
 
 The extension reads a flat text file (`pillar_waf.rules_path`), one rule per
 line:
 
-```
+```text
 PILLAR-SQLI-UNION|high|param,ua|(?i)union\s+(all\s+)?select
 PILLAR-XSS-SCRIPT|high|param,ua|(?i)<script\b
 PILLAR-TRAVERSAL-DOTDOT|high|param|\.\.[/\\]
@@ -520,7 +557,7 @@ Then:
   --min-samples 50
 ```
 
-```
+```json
 {
   "site": "shop.example.com",
   "observed": 1200,
@@ -583,7 +620,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 > baseline**. Verified: 60 observations, then one `/waf/observe` call, leaves
 > `observations: 1`. Use `pillar waf ml baseline` (which also overwrites, but
 > from a full corpus) or live learning instead. See
-> [troubleshooting.md](troubleshooting.md#wafobserve-resets-a-baseline).
+> [troubleshooting.md](troubleshooting.md#65-post-wafobserve-resets-a-baseline).
 
 ### 7.4 Refreshing a baseline
 
@@ -669,6 +706,10 @@ can never take the WAF offline.
 Expect `BLOCK` and `ALLOW` respectively. If a benign sample blocks, the corpus
 is unbalanced or the thresholds are too low.
 
+Add `--rules-dir /usr/local/src/Pillar/waf/rules` to include the deterministic
+rule pass. Without it the CLI (like the agent) loads no rule pack and you are
+testing the ML models alone.
+
 ---
 
 ## 9. Intel feed cadence and fair use
@@ -729,7 +770,7 @@ a web-accessible path. Caps: 512 MB archive, 50 000 members.
 
 `/etc/logrotate.d/pillar` covers `/var/log/pillar/*.log`:
 
-```
+```text
 daily, rotate 14, compress, delaycompress, missingok, notifempty,
 create 0640 pillar pillar
 ```
@@ -905,7 +946,7 @@ Beyond a single file, work the host:
 `remediate wordpress` requires `wp-cli` on `PATH` and exits 1 if it is missing.
 
 If the account is compromised at the OS level, Pillar cannot help. See
-[security-model.md](security-model.md#what-pillar-does-not-protect-against).
+[security-model.md](security-model.md#4-what-pillar-does-not-protect-against).
 
 ### 11.6 After the incident
 
@@ -944,7 +985,7 @@ done
 
 This is serial on purpose. Running many scans in parallel multiplies YARA
 memory and SQLite write contention; see
-[troubleshooting.md](troubleshooting.md#high-cpu--memory).
+[troubleshooting.md](troubleshooting.md#9-high-cpu-memory).
 
 ### Per-account policy
 
@@ -969,14 +1010,23 @@ re-checked against the calling account:
   `assert_own_path` before touching the agent.
 
 This is defence in depth, not a substitute for the agent's own checks. See
-[security-model.md](security-model.md#account-scoping-in-the-user-plugin).
+[security-model.md](security-model.md#33-account-scoping-in-the-user-plugin).
 
 ### Suspending an account
 
-The hooks call `POST /api/v1/watch/suspend`, which the agent does not
-implement. Until it does, suspending an account does not stop the watcher from
-scanning its files. If that matters, remove the account from the watcher's
-`--path` list or stop `pillar-watch.service` for the duration.
+The hooks call `POST /api/v1/watch/suspend`, which the agent serves at
+`/watch/suspend`. With the shipped `/api/v1` base URL the call 404s; correct
+`api_url` in `/etc/pillar/hooks.conf` first.
+
+Even then, `pillar watch` does not read the watch registry — it takes its roots
+from `--path` (default `/home`). So suspending an account records the state but
+does not stop the watcher from scanning its files. If that matters, narrow the
+watcher's `--path` list or stop `pillar-watch.service` for the duration.
+
+```bash
+# what the registry knows
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/watch | jq
+```
 
 ---
 

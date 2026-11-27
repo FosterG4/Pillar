@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS quarantine (
     reasons TEXT NOT NULL,
     owner TEXT,
     quarantined_at INTEGER NOT NULL,
-    restored_at INTEGER
+    restored_at INTEGER,
+    original_mode INTEGER NOT NULL DEFAULT 420
 );
 CREATE TABLE IF NOT EXISTS waf_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,21 +86,21 @@ class FindingsDB:
     def save_quarantine_record(self, record: QuarantineRecord) -> None:
         self._conn.execute(
             """
-            INSERT INTO quarantine (id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO quarantine (id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at, original_mode)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET restored_at = excluded.restored_at
             """,
             (
                 record.id, record.original_path, record.quarantine_path, record.sha256,
                 record.verdict, json.dumps(record.reasons), record.owner,
-                record.quarantined_at, record.restored_at,
+                record.quarantined_at, record.restored_at, record.original_mode,
             ),
         )
         self._conn.commit()
 
     def load_quarantine_record(self, record_id: str) -> QuarantineRecord | None:
         row = self._conn.execute(
-            "SELECT id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at FROM quarantine WHERE id = ?",
+            "SELECT id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at, original_mode FROM quarantine WHERE id = ?",
             (record_id,),
         ).fetchone()
         if row is None:
@@ -107,11 +108,11 @@ class FindingsDB:
         return QuarantineRecord(
             id=row[0], original_path=row[1], quarantine_path=row[2], sha256=row[3],
             verdict=row[4], reasons=json.loads(row[5]), owner=row[6],
-            quarantined_at=row[7], restored_at=row[8],
+            quarantined_at=row[7], restored_at=row[8], original_mode=row[9],
         )
 
     def list_quarantine_records(self, include_restored: bool = False) -> list[QuarantineRecord]:
-        sql = "SELECT id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at FROM quarantine"
+        sql = "SELECT id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at, original_mode FROM quarantine"
         if not include_restored:
             sql += " WHERE restored_at IS NULL"
         rows = self._conn.execute(sql).fetchall()
@@ -119,7 +120,7 @@ class FindingsDB:
             QuarantineRecord(
                 id=r[0], original_path=r[1], quarantine_path=r[2], sha256=r[3],
                 verdict=r[4], reasons=json.loads(r[5]), owner=r[6],
-                quarantined_at=r[7], restored_at=r[8],
+                quarantined_at=r[7], restored_at=r[8], original_mode=r[9],
             )
             for r in rows
         ]

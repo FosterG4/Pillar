@@ -168,8 +168,25 @@ class RemediationExecutor:
             return {"success": False, "detail": "skipped: no cleaner configured"}
         if self._dry_run:
             return {"success": True, "detail": f"dry-run: would clean {path}"}
-        self._cleaner.clean_file(path)
-        return {"success": True, "detail": f"cleaned {path}"}
+        # clean_file() needs the injection spans, not just the path: it excises
+        # specific byte ranges and leaves the rest of the file intact.
+        from pillar.remediation.cleaner import detect_injections
+
+        try:
+            raw = Path(path).read_bytes()
+        except OSError as exc:
+            # Let the cleaner report the problem: it owns the file handling and
+            # its error is more specific than ours.
+            log.debug("cannot read %s before cleaning: %s", path, exc)
+            injections: list[Any] = []
+        else:
+            injections = detect_injections(raw.decode("utf-8", errors="surrogateescape"))
+            if not injections:
+                return {"success": False, "detail": f"no injectable spans found in {path}"}
+
+        result = self._cleaner.clean_file(Path(path), injections)
+        removed = getattr(result, "removed", len(injections))
+        return {"success": True, "detail": f"cleaned {path} ({removed} span(s) removed)"}
 
     def _patch_wordpress(self, finding: dict) -> dict[str, Any]:
         path = finding["path"]

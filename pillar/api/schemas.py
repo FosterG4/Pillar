@@ -243,6 +243,25 @@ class WafEventsResponse(BaseModel):
     events: list[WafEventModel] = Field(description="Events, newest first.")
 
 
+class WafEventRequest(BaseModel):
+    """Body of ``POST /waf/event`` — the PHP sensor's fire-and-forget report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ip: str = Field(default="", max_length=64, description="Client address.")
+    rule: str = Field(default="", max_length=128, description="Rule or signal id.")
+    severity: str = Field(default="", max_length=16, description="low | medium | high.")
+    uri: str = Field(default="", max_length=2048, description="Request URI.")
+    detail: str = Field(default="", max_length=512, description="Free-form detail.")
+
+
+class WafEventAck(BaseModel):
+    """Result of ``POST /waf/event``."""
+
+    recorded: bool = Field(description="Whether the event was persisted.")
+    id: int = Field(default=0, description="Row id of the recorded event.")
+
+
 class WafInspectRequest(BaseModel):
     """Body of ``POST /waf/inspect``."""
 

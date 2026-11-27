@@ -54,6 +54,40 @@ def version() -> None:
 
 
 @app.command()
+def token(
+    action: str = typer.Argument("create", help="create | show"),
+) -> None:
+    """Create or display the API bearer token.
+
+    `create` prints a fresh token and the line to add to /etc/pillar/pillar.env.
+    It does not write the file: an operator should place the secret deliberately.
+    """
+    import secrets
+
+    if action == "create":
+        value = secrets.token_urlsafe(32)
+        typer.echo("Add this line to /etc/pillar/pillar.env (mode 0600):")
+        typer.echo("")
+        typer.secho(f"PILLAR_API_TOKEN={value}", fg=typer.colors.GREEN)
+        typer.echo("")
+        typer.echo("Then restart the API: systemctl restart pillar-api")
+        return
+
+    if action == "show":
+        settings = load_settings()
+        configured = settings.api_token.get_secret_value()
+        if not configured:
+            typer.secho("No API token configured.", fg=typer.colors.YELLOW)
+            raise typer.Exit(code=1)
+        # Never print the token itself; show only that it exists and its length.
+        typer.echo(f"API token is configured ({len(configured)} characters).")
+        return
+
+    typer.secho(f"Unknown action: {action} (expected create or show)", fg=typer.colors.RED)
+    raise typer.Exit(code=2)
+
+
+@app.command()
 def watch(
     path: list[Path] = typer.Option(  # noqa: B008
         None,
@@ -178,11 +212,20 @@ def scan(
         None, "--mode", help="Override policy mode for this run (detect-only|active)"
     ),
     owner: str | None = typer.Option(None, "--owner", help="cPanel user owning the scanned paths"),  # noqa: B008
+    quarantine: bool = typer.Option(  # noqa: B008
+        False,
+        "--quarantine",
+        help="Quarantine malicious files even in detect-only mode",
+    ),
 ) -> None:
     """Scan a file or directory tree and apply the configured policy."""
     settings, cache, db, vault = _ctx()
     engine = PolicyEngine(mode=mode or settings.mode)
-    executor = RemediationExecutor(vault=vault, dry_run=(mode or settings.mode) == "detect-only")
+    # --quarantine forces the vault action on, overriding detect-only's dry run.
+    executor = RemediationExecutor(
+        vault=vault,
+        dry_run=(mode or settings.mode) == "detect-only" and not quarantine,
+    )
     scanner = Scanner(
         cache,
         YaraEngine(settings.resolved_yara_rules_dir),

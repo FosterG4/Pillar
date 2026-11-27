@@ -45,7 +45,9 @@ from pillar.api.schemas import (
     ScanResponse,
     ScanResultModel,
     StatusResponse,
+    WafEventAck,
     WafEventModel,
+    WafEventRequest,
     WafEventsResponse,
     WafInspectRequest,
     WafInspectResponse,
@@ -363,6 +365,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post(
+        "/waf/event",
+        response_model=WafEventAck,
+        tags=["waf"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_waf_event(request: Request, body: WafEventRequest) -> WafEventAck:
+        """Record one WAF event. Called by the PHP sensor, fire-and-forget.
+
+        Never fails the caller: a database error returns ``recorded: false``
+        with HTTP 200, because the sensor must not care.
+        """
+        state = _state(request)
+        if state.db is None:
+            return WafEventAck(recorded=False)
+        try:
+            row_id = state.db.save_waf_event(
+                rule_id=body.rule or "UNKNOWN",
+                action=body.severity or "log",
+                client_ip=body.ip or None,
+                vhost=None,
+                detail=(body.detail or body.uri) or None,
+            )
+        except Exception:
+            log.exception("failed to record a WAF event")
+            return WafEventAck(recorded=False)
+        return WafEventAck(recorded=True, id=row_id)
+
+    @app.post(
         "/waf/inspect",
         response_model=WafInspectResponse,
         tags=["waf"],
@@ -434,6 +464,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         state = _state(request)
         store = BaselineStore(state.settings.resolved_ml_baseline_dir)
+        # Load first: a fresh store would start from zero observations and
+        # save_all() would overwrite the existing baseline with a single sample.
+        store.load_all()
         baseline = store.get(body.site)
         for name, value in body.params.items():
             baseline.observe(name, value)

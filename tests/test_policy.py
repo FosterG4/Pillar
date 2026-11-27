@@ -121,7 +121,7 @@ class _ExplodingVault:
 
 
 class _ExplodingCleaner:
-    def clean_file(self, path):
+    def clean_file(self, path, injections):
         raise RuntimeError("cleaner exploded")
 
 
@@ -129,7 +129,7 @@ class _RecordingCleaner:
     def __init__(self) -> None:
         self.cleaned: list = []
 
-    def clean_file(self, path):
+    def clean_file(self, path, injections):
         self.cleaned.append(path)
         return "ok"
 

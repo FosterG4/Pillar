@@ -150,7 +150,7 @@ is `None`, the resolved path is shown.
 > `pillar/intel/scheduler.py` does **not** read them. Each client enforces its
 > own module-level minimum instead (`MIN_RECENT_INTERVAL = 300`,
 > `MIN_FULL_INTERVAL = 3600`, OTX `min_interval=600`). Changing them has no
-> effect today. See [troubleshooting.md](troubleshooting.md#intel-cadence-settings-have-no-effect).
+> effect today. See [troubleshooting.md](troubleshooting.md#25-intel-cadence-settings-have-no-effect).
 
 #### Additional abuse.ch feeds
 
@@ -220,6 +220,18 @@ Two variables are read directly from the process environment, not through
 
 Because the units use `EnvironmentFile=-/etc/pillar/pillar.env`, adding
 `PILLAR_API_SCAN_ROOTS=/home` to that file does reach the API process.
+
+#### Documented but not read
+
+`deploy/config/pillar.env.example` also lists two watcher variables:
+
+| Variable | Documented default | Reality |
+|---|---|---|
+| `PILLAR_WATCH_PATHS` | `/home` | **Not read by any code.** `pillar watch` takes its roots from `--path` (default `/home`). |
+| `PILLAR_WATCH_DEBOUNCE_SECONDS` | `2.0` | **Not read by any code.** `pillar watch` takes it from `--debounce` (default `2.0`). |
+
+Setting them has no effect. Use the CLI flags, or edit
+`pillar-watch.service`'s `ExecStart`.
 
 ### 3.3 A complete server env file
 
@@ -355,7 +367,7 @@ What it does, in order:
 
 All three services run as `pillar:pillar` with the hardening set documented in
 [`deploy/README.md`](../deploy/README.md#hardening) and analysed in
-[security-model.md](security-model.md#systemd-hardening).
+[security-model.md](security-model.md#38-systemd-hardening).
 
 ### Verify
 
@@ -414,7 +426,7 @@ ls -1 /var/lib/pillar/yara-rules/*.yar | wc -l
 ```
 
 Expected: a few hundred to a few thousand files. If it is `0`, read
-[troubleshooting.md](troubleshooting.md#yara-rules-never-appear).
+[troubleshooting.md](troubleshooting.md#34-yara-rules-never-appear).
 
 Sync a single feed while debugging:
 
@@ -442,13 +454,23 @@ Start in `detect-only` (the default) so nothing is moved:
 
 Expected output ends with a summary line:
 
-```
+```text
 Scanned: 412 files | clean: 409 | suspicious: 2 | malicious: 1
 ```
 
 Each non-clean file prints its verdict, reasons, the policy decision and the
-per-action outcome. In `detect-only` the executor is a dry run, so
-`action quarantine: [ok] dry-run: would quarantine /home/alice/public_html/x.php`.
+per-action outcome. In `detect-only` the only action is `log`:
+
+```text
+[MALICIOUS ] /home/alice/public_html/x.php
+    - YARA rule Webshell_PHP_Obfuscated_Eval
+    - heuristic PHP_EVAL_CHAIN: eval() over nested decode/gzip chains (classic webshell obfuscation)
+    policy: [malicious] actions=[log] (notify): detect-only mode (server): log-only observation; notify operator about malicious file
+    action log: [ok] log-only: finding persistence is the caller's responsibility
+```
+
+Nothing is moved. `detect-only` never produces a quarantine action at all — the
+policy engine returns `[log]` for every verdict in that mode.
 
 When you are ready to remediate, either flip the server default or override for
 one run:
@@ -462,7 +484,7 @@ PILLAR_MODE=active
 systemctl restart pillar-watch.service
 ```
 
-Read [admin-guide.md](admin-guide.md#the-two-policy-modes) before switching to
+Read [admin-guide.md](admin-guide.md#1-the-two-policy-modes) before switching to
 `active`.
 
 ---
@@ -526,7 +548,7 @@ systemctl reload ea-php81-php-fpm
 >
 > The symptom is a site that returns 404 for every URL while the FPM log shows
 > the worker dying. See
-> [troubleshooting.md](troubleshooting.md#waf-sensor-returns-404-for-every-url).
+> [troubleshooting.md](troubleshooting.md#4-the-waf-sensor-returns-404-for-every-url).
 
 ### 8.4 Sensor environment variables
 
@@ -559,7 +581,7 @@ Expected: 33 self-contained cases pass, exit code 0.
 > `/waf/inspect` (no `/api/v1` prefix). Until that is reconciled the ML call
 > returns 404, the sensor treats it as a failure and falls back to
 > `action=allow, degraded=true`. Rule-based blocking is unaffected. See
-> [troubleshooting.md](troubleshooting.md#ml-never-blocks-from-the-php-sensor).
+> [troubleshooting.md](troubleshooting.md#66-ml-never-blocks-from-the-php-sensor).
 
 ---
 
@@ -640,7 +662,7 @@ install -m 0644 /usr/local/src/Pillar/waf/ext/rules.sample.txt \
 
 Rules are one per line, `#` comments and blank lines ignored:
 
-```
+```text
 id|severity|sources|pattern
 ```
 
@@ -775,11 +797,17 @@ The six events are `postwwwacct`, `prekillacct`, `postkillacct`,
 `postsuspendacct`, `postunsuspendacct`, `postmodifyacct`.
 
 > **Known gap.** The hooks call `POST /api/v1/watch/register`,
-> `/watch/unregister`, `/watch/suspend` and `/watch/unsuspend`. Those four
-> endpoints do **not** exist in `pillar/api/app.py`. The hooks log a warning and
-> the cPanel operation still succeeds (every hook ends with `exit 0`), but no
-> account is actually registered with the watcher. See
-> [troubleshooting.md](troubleshooting.md#hooks-log-404-watchregister).
+> `/watch/unregister`, `/watch/suspend` and `/watch/unsuspend`. The agent
+> **does** serve those four routes, but at `/watch/*` — not `/api/v1/watch/*`.
+> With the shipped `/api/v1` base URL every call 404s, the hooks log a warning,
+> and the cPanel operation still succeeds (every hook ends with `exit 0`), but
+> no account is registered. Set `api_url=http://127.0.0.1:8410` in
+> `/etc/pillar/hooks.conf`. See
+> [troubleshooting.md](troubleshooting.md#10-hooks-log-404-watchregister).
+>
+> Even with the URL corrected, `pillar watch` does not yet read the registry —
+> it still takes its roots from `--path`. The registry is the durable record;
+> wiring it into the watcher is the remaining step.
 
 ### Verify
 
@@ -810,7 +838,7 @@ Run these in order. Each row gives the command and the expected result.
 | 8 | `/opt/pillar/venv/bin/pillar intel status` | non-empty `counts` and `sync_state` |
 | 9 | `ls -1 /var/lib/pillar/yara-rules/*.yar \| wc -l` | > 0 |
 | 10 | `/opt/pillar/venv/bin/pillar waf ml status` | JSON with `enabled`, `thresholds`, `supervised`, `baselines` |
-| 11 | `/opt/pillar/venv/bin/pillar waf inspect --value "1' UNION SELECT password FROM users--"` | `verdict: BLOCK` |
+| 11 | `/opt/pillar/venv/bin/pillar waf inspect --rules-dir /usr/local/src/Pillar/waf/rules --value "1' UNION SELECT password FROM users--"` | `verdict: BLOCK` with a `rule:PILLAR-SQLI-UNION` signal |
 | 12 | `/opt/pillar/venv/bin/pillar quarantine list` | `No quarantined files.` (or a list) |
 | 13 | `stat -c '%a %U:%G' /etc/pillar/pillar.env` | `600 root:pillar` |
 | 14 | `stat -c '%a' /var/lib/pillar/quarantine` | `700` |
@@ -897,12 +925,12 @@ These are real, reproduced problems. Each one is expanded in
 
 | Gotcha | Symptom | Where |
 |---|---|---|
-| `php_admin_value[<unknown>]` in an FPM pool | Worker dies, Apache returns **404**, not 500 | [§8.3](#83-the-fpm-pool-gotcha--read-this) |
+| `php_admin_value[<unknown>]` in an FPM pool | Worker dies, Apache returns **404**, not 500 | [§8.3](#83-the-fpm-pool-gotcha-read-this) |
 | `curl 127.0.0.1` with a `Host:` header | 404 on cPanel; use the server's real IP | [§12](#testing-through-apache) |
-| cPanel password policy | Rejects a password containing the username | [troubleshooting](troubleshooting.md#cpanel-rejects-a-password-that-contains-the-username) |
-| MalwareBazaar export auth | The key goes **in the URL path**, not a header | [troubleshooting](troubleshooting.md#intel-sync-returns-401) |
-| YARAify `/download/` URL | Serves HTML; the real bundle is `/yarahub/yaraify-rules.zip` | [troubleshooting](troubleshooting.md#yara-rules-never-appear) |
-| URLhaus `/downloads/*` | Returns 410; moved to `urlhaus-api.abuse.ch/v2/files/exports/<key>/...` | [troubleshooting](troubleshooting.md#intel-sync-returns-401) |
+| cPanel password policy | Rejects a password containing the username | [troubleshooting](troubleshooting.md#12-cpanel-rejects-a-password-that-contains-the-username) |
+| MalwareBazaar export auth | The key goes **in the URL path**, not a header | [troubleshooting](troubleshooting.md#2-pillar-intel-sync-returns-401) |
+| YARAify `/download/` URL | Serves HTML; the real bundle is `/yarahub/yaraify-rules.zip` | [troubleshooting](troubleshooting.md#34-yara-rules-never-appear) |
+| URLhaus `/downloads/*` | Returns 410; moved to `urlhaus-api.abuse.ch/v2/files/exports/<key>/...` | [troubleshooting](troubleshooting.md#2-pillar-intel-sync-returns-401) |
 
 The feed URLs the code actually uses:
 

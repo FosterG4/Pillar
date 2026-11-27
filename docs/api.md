@@ -17,7 +17,7 @@ Related: [install.md](install.md), [admin-guide.md](admin-guide.md),
 The app is created with no `root_path` and no router prefix, so every route is
 served at the root:
 
-```
+```text
 http://127.0.0.1:8410/health
 http://127.0.0.1:8410/status
 http://127.0.0.1:8410/waf/inspect
@@ -45,7 +45,7 @@ The PHP sensor has the same problem for its ML call: it posts to
 
 Every endpoint except `GET /health` requires a bearer token.
 
-```
+```http
 Authorization: Bearer <PILLAR_API_TOKEN>
 ```
 
@@ -64,7 +64,7 @@ Implementation (`pillar/api/auth.py`):
 
 `create_app()`'s lifespan handler raises before serving:
 
-```
+```text
 RuntimeError: PILLAR_API_TOKEN is not set; refusing to start the API.
 Generate one with: python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
@@ -323,7 +323,7 @@ Response `200`:
 > `?owner=<user>` and the WHM plugin sends `?vhost=...`; FastAPI ignores
 > unknown query parameters, so those calls succeed but are **not filtered**.
 > The user plugin compensates with `filter_own()` client-side. See
-> [security-model.md](security-model.md#account-scoping-in-the-user-plugin).
+> [security-model.md](security-model.md#33-account-scoping-in-the-user-plugin).
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" \
@@ -559,6 +559,19 @@ Response `200`:
 
 The response shape is stable: the PHP sensor parses exactly these six keys.
 
+> **The agent's detector currently loads no rule pack.** `build_state()` passes
+> `rules_dir=Path(__file__).parent.parent / "waf" / "rules"`, which resolves to
+> `pillar/waf/rules/` — a directory that does not exist. The shipped pack is at
+> `waf/rules/builtin.json` (repository root, 21 rules). `Detector.from_paths()`
+> silently skips a missing directory, so `state.detector._rules is None` and
+> `/waf/inspect` scores with the ML models only. Verified: a UNION SELECT
+> payload returns `signals: [("supervised", "request")]` with no `rule` signal.
+>
+> Consequence: rule-based blocking through the API does not happen today. The
+> PHP sensor's own built-in rules and the C extension are unaffected — they
+> carry their own rule sets. `pillar waf inspect --rules-dir waf/rules` shows
+> the intended behaviour.
+
 | Status | When |
 |---|---|
 | `200` | Always, including every failure mode |
@@ -674,6 +687,158 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/ml/status | jq '
 
 ---
 
+### `GET /watch`
+
+Accounts the real-time watcher covers. Backed by
+`pillar/api/watch_registry.py`, persisted as JSON at
+`<state_dir>/watch/accounts.json`.
+
+Response `200`:
+
+```json
+{
+  "count": 1,
+  "accounts": [
+    {
+      "user": "alice",
+      "roots": ["/home/alice/public_html"],
+      "suspended": false,
+      "registered_at": 1717000000
+    }
+  ]
+}
+```
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/watch | jq
+```
+
+---
+
+### `POST /watch/register`
+
+Register or update an account's web roots. Called by the `postwwwacct` hook.
+
+Request body:
+
+```json
+{"user": "alice", "roots": ["/home/alice/public_html", "/home/alice/public_ftp"]}
+```
+
+| Field | Type | Required | Constraint |
+|---|---|---|---|
+| `user` | str | yes | `min_length=1`, `max_length=64` |
+| `roots` | list[str] | no | Default `[]`. Max 64 after cleaning. |
+
+Response `200`:
+
+```json
+{"user": "alice", "roots": ["/home/alice/public_html"], "suspended": false, "accounts": 1}
+```
+
+| Status | When | `detail` |
+|---|---|---|
+| `200` | Registered | — |
+| `400` | Invalid account name | `invalid account name: '../etc'` |
+| `400` | More than 64 roots | `too many roots for alice (max 64)` |
+| `422` | `user` missing or too long | — |
+
+Behaviour worth knowing:
+
+- **Idempotent.** Registering the same account twice rewrites the same record.
+- **Roots merge, they do not replace.** A hook that reports only the roots it
+  discovered cannot silently reduce coverage.
+- **Relative roots are dropped silently.** `"relative"` is discarded; the call
+  still returns `200` with the roots that survived.
+- **Registering clears `suspended`.**
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"user":"alice","roots":["/home/alice/public_html"]}' \
+  http://127.0.0.1:8410/watch/register | jq
+```
+
+---
+
+### `POST /watch/unregister`
+
+Drop an account. Called by the `prekillacct` hook.
+
+Request body:
+
+```json
+{"user": "alice"}
+```
+
+Response `200`:
+
+```json
+{"user": "alice", "roots": [], "suspended": false, "accounts": 0}
+```
+
+Unregistering an unknown account is **not** an error: it returns `200` with the
+current account count. That makes the hook idempotent.
+
+| Status | When |
+|---|---|
+| `200` | Always (unknown account included) |
+| `422` | `user` missing or too long |
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"user":"alice"}' \
+  http://127.0.0.1:8410/watch/unregister | jq
+```
+
+---
+
+### `POST /watch/suspend` and `POST /watch/unsuspend`
+
+Stop or resume watching an account's roots.
+
+Request body (both):
+
+```json
+{"user": "alice"}
+```
+
+Response `200` (both):
+
+```json
+{"user": "alice", "roots": ["/home/alice/public_html"], "suspended": true, "accounts": 1}
+```
+
+`suspended` is `true` for `/watch/suspend` and `false` for `/watch/unsuspend`.
+
+Suspending an account the registry has never seen **creates** it with an empty
+root list, so the state is not lost when the agent was installed after the
+account existed.
+
+| Status | When |
+|---|---|
+| `200` | Always |
+| `422` | `user` missing or too long |
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"user":"alice"}' \
+  http://127.0.0.1:8410/watch/suspend | jq
+
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"user":"alice"}' \
+  http://127.0.0.1:8410/watch/unsuspend | jq
+```
+
+> **The registry is not yet read by `pillar watch`.** `WatchRegistry` has an
+> `active_roots()` method that returns every non-suspended account's roots, but
+> `pillar/cli.py` does not call it: `pillar watch` still takes its roots from
+> `--path` (default `/home`). The registry is a durable record of what the hooks
+> reported; wiring it into the watcher is the remaining step. Until then,
+> suspending an account does not stop the watcher from scanning its files.
+
+---
+
 ## Endpoints the consumers expect but the agent does not serve
 
 These are referenced by code in this repository and return `404` today. They
@@ -685,10 +850,10 @@ are listed so you can tell a missing feature from a misconfiguration.
 | `POST` | `/waf/event` | `waf/php-sensor/pillar-sensor.php` | Event reports are dropped |
 | `POST` | `/api/v1/waf/event` | `waf/php-sensor/pillar-sensor.php` | Event reports are dropped |
 | `POST` | `/waf/upload-check` | `waf/php-sensor/pillar-sensor.php` | Upload checking never blocks |
-| `POST` | `/api/v1/watch/register` | `cpanel/hooks/lib/PillarHooks.pm` | New accounts are not registered with the watcher |
-| `POST` | `/api/v1/watch/unregister` | `cpanel/hooks/lib/PillarHooks.pm` | Terminated accounts stay registered |
-| `POST` | `/api/v1/watch/suspend` | `cpanel/hooks/lib/PillarHooks.pm` | Suspension does not stop watching |
-| `POST` | `/api/v1/watch/unsuspend` | `cpanel/hooks/lib/PillarHooks.pm` | Unsuspension does not resume watching |
+
+The `/watch/*` endpoints **do** exist (see above), but the hooks call them at
+`/api/v1/watch/*`. With the shipped `/api/v1` base URL they still 404; correct
+`api_url` in `/etc/pillar/hooks.conf` to `http://127.0.0.1:8410` and they work.
 
 Every consumer fails open on a 404, so none of these break a site or a cPanel
 operation. They do mean the feature is inert.
@@ -755,6 +920,14 @@ curl -s -X POST -H "$AUTH" -H "$JSON" \
 
 # ml status
 curl -s -H "$AUTH" "$BASE/ml/status" | jq
+
+# watch registry
+curl -s -H "$AUTH" "$BASE/watch" | jq
+curl -s -X POST -H "$AUTH" -H "$JSON" \
+  -d '{"user":"alice","roots":["/home/alice/public_html"]}' "$BASE/watch/register" | jq
+curl -s -X POST -H "$AUTH" -H "$JSON" -d '{"user":"alice"}' "$BASE/watch/suspend" | jq
+curl -s -X POST -H "$AUTH" -H "$JSON" -d '{"user":"alice"}' "$BASE/watch/unsuspend" | jq
+curl -s -X POST -H "$AUTH" -H "$JSON" -d '{"user":"alice"}' "$BASE/watch/unregister" | jq
 
 # openapi
 curl -s -o /dev/null -w '%{http_code}\n' "$BASE/docs"

@@ -37,6 +37,26 @@ def _default_scan_roots() -> tuple[str, ...]:
     return _DEFAULT_ROOTS_POSIX
 
 
+def _waf_rules_dir() -> Path:
+    """Locate the WAF rule pack directory.
+
+    The pack lives at ``<repo>/waf/rules`` (``builtin.json``), which is a
+    sibling of the ``pillar`` package, not inside it. Resolve from this file so
+    an installed layout and a source checkout both work.
+    """
+    here = Path(__file__).resolve()
+    candidates = (
+        here.parent.parent.parent / "waf" / "rules",  # <repo>/pillar/api/deps.py
+        here.parent.parent / "waf" / "rules",  # <repo>/pillar/waf/rules
+        Path("/opt/pillar/waf/rules"),  # installed layout
+    )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    log.warning("WAF rule pack directory not found; /waf/inspect will be ML-only")
+    return candidates[0]
+
+
 def scan_roots() -> tuple[Path, ...]:
     """Resolved allowlist of directories ``POST /scan`` may read."""
     raw = os.environ.get("PILLAR_API_SCAN_ROOTS", "")
@@ -134,7 +154,7 @@ def build_state(settings: Settings) -> AppState:
 
     try:
         state.detector = Detector.from_paths(
-            rules_dir=Path(__file__).resolve().parent.parent / "waf" / "rules",
+            rules_dir=_waf_rules_dir(),
             model_path=settings.resolved_ml_model_path,
             config=DetectorConfig(
                 supervised_block=settings.ml_supervised_block,

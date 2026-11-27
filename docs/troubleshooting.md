@@ -21,7 +21,7 @@ at `/etc/pillar/pillar.env`, state at `/var/lib/pillar`.
 systemctl status pillar-api.service
 ```
 
-```
+```text
 RuntimeError: PILLAR_API_TOKEN is not set; refusing to start the API.
 Generate one with: python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
@@ -54,7 +54,7 @@ Check `EnvironmentFile=-/etc/pillar/pillar.env` is present in the unit.
 
 **Symptom**
 
-```
+```text
 ERROR:    [Errno 98] error while attempting to bind on address ('127.0.0.1', 8410):
           address already in use
 ```
@@ -90,7 +90,7 @@ curl -s http://127.0.0.1:8410/health | jq .status
 
 **Symptom** — the API or CLI hangs, then:
 
-```
+```text
 sqlite3.OperationalError: database is locked
 ```
 
@@ -166,7 +166,7 @@ systemctl show pillar.target -p Wants
 
 **Symptom**
 
-```
+```text
 httpx.HTTPStatusError: Client error '401 Unauthorized' for url
 'https://mb-api.abuse.ch/v2/files/exports/recent.csv'
 ```
@@ -176,7 +176,7 @@ Note the URL: **no key in it**.
 **Cause** — MalwareBazaar and URLhaus exports put the auth key **in the URL
 path**, not in a header:
 
-```
+```text
 https://mb-api.abuse.ch/v2/files/exports/<AUTH_KEY>/recent.csv
 https://urlhaus-api.abuse.ch/v2/files/exports/<AUTH_KEY>/clamav/urlhaus.ndb
 ```
@@ -240,7 +240,7 @@ PILLAR_MALWAREBAZAAR_AUTH_KEY=abc123
 
 **Symptom**
 
-```
+```text
 Client error '410 Gone' for url 'https://urlhaus.abuse.ch/downloads/...'
 ```
 
@@ -265,7 +265,7 @@ grep -n 'EXPORT_BASE' /opt/pillar/venv/lib/python3.11/site-packages/pillar/intel
 
 **Symptom**
 
-```
+```text
 Client error '403 Forbidden' for url 'https://otx.alienvault.com/api/v1/pulses/subscribed'
 ```
 
@@ -335,7 +335,7 @@ systemctl list-timers pillar-intel.timer --no-pager
 
 **Symptom** — `/health` reports `"yara": false`, and the journal shows:
 
-```
+```text
 yara-python not installed; YARA scanning disabled
 ```
 
@@ -371,7 +371,7 @@ is broken).
 journalctl -u pillar-api.service --since today | grep -i yara
 ```
 
-```
+```text
 YARA: compiled 1987 rule files from /var/lib/pillar/yara-rules (3 skipped)
 YARA: skipping rule bad_rule (does not compile)
 ```
@@ -577,15 +577,17 @@ jq -r 'select(.action=="block") | [.ts, .rule_id, .param, .uri] | @tsv' \
   /var/log/pillar/waf.log | tail -20
 ```
 
-Or reproduce it offline:
+Or reproduce it offline. `--rules-dir` is required to include the rule pass:
 
 ```bash
-/opt/pillar/venv/bin/pillar waf inspect --param q --value "the exact value"
+/opt/pillar/venv/bin/pillar waf inspect --rules-dir /usr/local/src/Pillar/waf/rules \
+  --param q --value "the exact value"
 ```
 
-```
-block (score 1.00): rule:PILLAR-SQLI-UNION=1.00
-  rule       PILLAR-SQLI-UNION      1.000  high on GET:q
+```text
+block (score 1.00): rule:PILLAR-SQLI-UNION=1.00, supervised:request=0.92
+  rule       PILLAR-SQLI-UNION        1.000  high on GET:q
+  supervised request                  0.920  param q scored 0.920
 verdict: BLOCK
 ```
 
@@ -621,16 +623,23 @@ There is no per-value allowlist. In order of preference:
 4. **Turn the rule off for the whole server** by deleting its line.
 
 For the Python engine's packs, edit the JSON and restart
-`pillar-api.service`. Note the pack lives inside the installed package
-(`/opt/pillar/venv/lib/python3.11/site-packages/pillar/waf/rules/`), so an
-upgrade overwrites it.
+`pillar-api.service`. Note the pack lives at `waf/rules/builtin.json` in the
+repository, while the agent looks in `pillar/waf/rules/` — a directory that does
+not exist, so the agent currently loads no pack at all. See
+[api.md](api.md#post-wafinspect).
 
 **Confirm**
 
 ```bash
-/opt/pillar/venv/bin/pillar waf inspect --param q --value "the exact value"
-# verdict: LOG (not BLOCK)
+/opt/pillar/venv/bin/pillar waf inspect --rules-dir /usr/local/src/Pillar/waf/rules \
+  --param q --value "the exact value"
+# verdict: ALLOW (or BLOCK if an ML score still crosses a threshold)
 ```
+
+Note that lowering a rule from `high` to `medium` removes its ability to block
+but does **not** make the detector return `log`: `Detector._decide()` only logs
+on an ML threshold crossing. The rule hit still appears as a signal and still
+raises the reported score.
 
 ### 5.3 The block is from ML, not a rule
 
@@ -754,8 +763,8 @@ systemctl restart pillar-api.service
 **Confirm**
 
 ```bash
-/opt/pillar/venv/bin/pillar waf inspect --site shop.example.com \
-  --value "1' UNION SELECT password FROM users--"
+/opt/pillar/venv/bin/pillar waf inspect --rules-dir /usr/local/src/Pillar/waf/rules \
+  --site shop.example.com --value "1' UNION SELECT password FROM users--"
 # verdict: BLOCK
 ```
 
@@ -820,7 +829,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 /opt/pillar/venv/bin/pillar quarantine restore abcdef0123456789
 ```
 
-```
+```text
 ValueError: record abcdef0123456789 already restored
 ```
 
@@ -838,7 +847,7 @@ sqlite3 /var/lib/pillar/pillar.db \
 
 **Symptom**
 
-```
+```text
 FileNotFoundError: quarantined file missing: /var/lib/pillar/quarantine/ab/abcdef0123456789
 ```
 
@@ -863,7 +872,7 @@ sqlite3 /var/lib/pillar/pillar.db \
 
 **Symptom**
 
-```
+```text
 KeyError: unknown quarantine record: deadbeef
 ```
 
@@ -902,15 +911,16 @@ stat -c '%a %U:%G' /home/alice/public_html/x.php
 
 **Symptom**
 
-```
+```text
 PermissionError: [Errno 13] Permission denied: '/home/alice/public_html/x.php'
 ```
 
-**Cause** — the agent runs as `pillar`, and `pillar-watch.service` sets
-`ReadOnlyPaths=/home`. The agent cannot write into `/home`.
+**Cause** — the agent runs as `pillar`, and every unit sets
+`ProtectHome=read-only` (`pillar-watch.service` additionally sets
+`ReadOnlyPaths=/home`). The agent cannot write into `/home`.
 
 **Fix** — restore from the CLI as root, or relax the unit. Restoring through
-the API while `ReadOnlyPaths=/home` is set will always fail.
+the API will fail while `/home` is read-only to the service.
 
 ```bash
 # as root
@@ -920,7 +930,7 @@ the API while `ReadOnlyPaths=/home` is set will always fail.
 **Confirm**
 
 ```bash
-systemctl show pillar-api.service -p ReadOnlyPaths
+systemctl show pillar-api.service -p ProtectHome -p ReadOnlyPaths
 ```
 
 ---
@@ -1183,21 +1193,29 @@ journalctl -u pillar-watch.service | grep -i inotify
 tail -n 20 /var/log/pillar/hooks.log
 ```
 
-```
+```text
 pillar-hooks[warning]: postwwwacct: could not register alice:
   agent returned HTTP 404 (Not Found) for POST /watch/register
 ```
 
 **Cause** — the hooks call `POST /api/v1/watch/register`,
-`/watch/unregister`, `/watch/suspend` and `/watch/unsuspend`. Those four
-endpoints do not exist in `pillar/api/app.py`.
+`/watch/unregister`, `/watch/suspend` and `/watch/unsuspend`. The agent serves
+those routes at `/watch/*`, **not** `/api/v1/watch/*`, and the hooks default to
+the `/api/v1` base URL.
 
-**Fix** — nothing to configure. The hooks fail open: every script ends with
-`exit 0`, so account creation, suspension and termination all succeed. The
-integration is simply inert until the agent implements the endpoints.
+**Fix** — correct the base URL:
 
-Workaround: register roots manually by adding them to the watcher's `--path`
-list.
+```bash
+vi /etc/pillar/hooks.conf     # api_url=http://127.0.0.1:8410
+```
+
+The hooks fail open either way: every script ends with `exit 0`, so account
+creation, suspension and termination all succeed even while the integration is
+inert.
+
+Note that even with the URL corrected, `pillar watch` does not read the
+registry yet — it takes its roots from `--path`. Registering an account records
+it durably but does not change what the watcher scans.
 
 **Confirm**
 
@@ -1205,7 +1223,9 @@ list.
 curl -s -o /dev/null -w '%{http_code}\n' -X POST \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"user":"alice","roots":[]}' http://127.0.0.1:8410/watch/register
-# 404 → this is the cause
+# 200 → the route exists; the 404 was the /api/v1 prefix
+
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/watch | jq
 ```
 
 ---
