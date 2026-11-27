@@ -49,6 +49,16 @@ class Settings(BaseSettings):
     # --- YARA ---
     yara_rules_dir: Path | None = None
 
+    # --- Machine learning (Phase 7) ---
+    ml_enabled: bool = True
+    ml_model_path: Path | None = None
+    ml_baseline_dir: Path | None = None
+    ml_supervised_block: float = Field(default=0.90, ge=0.0, le=1.0)
+    ml_supervised_log: float = Field(default=0.60, ge=0.0, le=1.0)
+    ml_baseline_block: float = Field(default=0.95, ge=0.0, le=1.0)
+    ml_baseline_log: float = Field(default=0.75, ge=0.0, le=1.0)
+    ml_require_agreement: bool = False
+
     # --- Scanner ---
     max_file_size_mb: int = Field(default=20, ge=1)
     heuristics_enabled: bool = True
@@ -76,6 +86,14 @@ class Settings(BaseSettings):
     @property
     def resolved_feeds_dir(self) -> Path:
         return self.state_dir / "feeds"
+
+    @property
+    def resolved_ml_model_path(self) -> Path:
+        return self.ml_model_path or (self.state_dir / "ml" / "supervised.json")
+
+    @property
+    def resolved_ml_baseline_dir(self) -> Path:
+        return self.ml_baseline_dir or (self.state_dir / "ml" / "baselines")
 
     def ensure_dirs(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)

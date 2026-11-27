@@ -25,9 +25,13 @@ app = typer.Typer(help="Pillar — antimalware & WAF for cPanel servers", no_arg
 intel_app = typer.Typer(help="Threat intel feed management")
 quarantine_app = typer.Typer(help="Quarantine management")
 remediate_app = typer.Typer(help="Server remediation (cron, processes, WordPress)")
+waf_app = typer.Typer(help="WAF inspection and machine-learning models")
+ml_app = typer.Typer(help="Machine-learning detection models")
 app.add_typer(intel_app, name="intel")
 app.add_typer(quarantine_app, name="quarantine")
 app.add_typer(remediate_app, name="remediate")
+app.add_typer(waf_app, name="waf")
+waf_app.add_typer(ml_app, name="ml")
 
 log = get_logger(__name__)
 
@@ -56,7 +60,7 @@ def scan(
     mode: Mode | None = typer.Option(  # noqa: B008
         None, "--mode", help="Override policy mode for this run (detect-only|active)"
     ),
-    owner: str | None = typer.Option(None, "--owner", help="cPanel user owning the scanned paths"),
+    owner: str | None = typer.Option(None, "--owner", help="cPanel user owning the scanned paths"),  # noqa: B008
 ) -> None:
     """Scan a file or directory tree and apply the configured policy."""
     settings, cache, db, vault = _ctx()
@@ -113,7 +117,7 @@ def remediate_cron(
     cron_dir: Path = typer.Option(  # noqa: B008
         Path("/var/spool/cron"), "--dir", help="Directory containing crontab files"
     ),
-    apply: bool = typer.Option(False, "--apply", help="Actually remove suspicious lines (default: report only)"),
+    apply: bool = typer.Option(False, "--apply", help="Actually remove suspicious lines (default: report only)"),  # noqa: B008
 ) -> None:
     """Find (and optionally remove) suspicious cron entries."""
     _settings, _cache, _db, _vault = _ctx()
@@ -132,7 +136,7 @@ def remediate_cron(
 
 @remediate_app.command("processes")
 def remediate_processes(
-    kill: bool = typer.Option(False, "--kill", help="Kill suspicious processes (default: report only)"),
+    kill: bool = typer.Option(False, "--kill", help="Kill suspicious processes (default: report only)"),  # noqa: B008
 ) -> None:
     """Find (and optionally kill) suspicious processes."""
     _settings, _cache, _db, _vault = _ctx()
@@ -153,7 +157,7 @@ def remediate_wordpress(
     path: Path = typer.Argument(  # noqa: B008
         ..., exists=True, help="WordPress installation directory"
     ),
-    apply: bool = typer.Option(False, "--apply", help="Apply updates (default: report only)"),
+    apply: bool = typer.Option(False, "--apply", help="Apply updates (default: report only)"),  # noqa: B008
 ) -> None:
     """Audit (and optionally harden) a WordPress installation."""
     _settings, _cache, _db, _vault = _ctx()
@@ -185,7 +189,7 @@ def remediate_wordpress(
 
 @intel_app.command("sync")
 def intel_sync(
-    only: str = typer.Option(
+    only: str = typer.Option(  # noqa: B008
         "",
         "--only",
         help="Comma-separated feed names to sync (default: all enabled). "
@@ -223,6 +227,158 @@ def intel_status() -> None:
             default=str,
         )
     )
+
+
+@waf_app.command("inspect")
+def waf_inspect(
+    param: str = typer.Option("q", "--param", help="Parameter name to report in the verdict"),  # noqa: B008
+    value: str = typer.Option(..., "--value", help="Request value to inspect"),  # noqa: B008
+    site: str = typer.Option("", "--site", help="Site id for the per-site baseline"),  # noqa: B008
+    rules_dir: Path | None = typer.Option(None, "--rules-dir", help="WAF rule pack directory"),  # noqa: B008
+) -> None:
+    """Inspect one value through rules + both ML models and print the verdict."""
+    from pillar.waf.ml.baseline import SiteBaseline
+    from pillar.waf.ml.detector import Detector, DetectorConfig
+
+    settings, _cache, _db, _vault = _ctx()
+    config = DetectorConfig(
+        supervised_block=settings.ml_supervised_block,
+        supervised_log=settings.ml_supervised_log,
+        baseline_block=settings.ml_baseline_block,
+        baseline_log=settings.ml_baseline_log,
+        require_agreement=settings.ml_require_agreement,
+        ml_enabled=settings.ml_enabled,
+    )
+
+    baseline = None
+    if site:
+        path = settings.resolved_ml_baseline_dir / f"{site}.json"
+        if path.is_file():
+            baseline = SiteBaseline.load(path)
+
+    detector = Detector.from_paths(
+        rules_dir=rules_dir or Path(__file__).parent / "waf" / "rules",
+        model_path=settings.resolved_ml_model_path,
+        config=config,
+    )
+    detector._baseline = baseline  # noqa: SLF001 - CLI wiring
+
+    result = detector.inspect({param: value})
+    typer.echo(result.explain())
+    for signal in result.signals:
+        typer.echo(f"  {signal.kind:10s} {signal.name:24s} {signal.score:.3f}  {signal.detail}")
+    if result.blocked:
+        typer.secho("verdict: BLOCK", fg=typer.colors.RED)
+    elif result.action.value == "log":
+        typer.secho("verdict: LOG", fg=typer.colors.YELLOW)
+    else:
+        typer.secho("verdict: ALLOW", fg=typer.colors.GREEN)
+
+
+@ml_app.command("status")
+def ml_status() -> None:
+    """Show the supervised model and per-site baseline status."""
+    from pillar.waf.ml.baseline import BaselineStore
+    from pillar.waf.ml.supervised import load_or_seed
+
+    settings, _cache, _db, _vault = _ctx()
+    model = load_or_seed(settings.resolved_ml_model_path)
+    store = BaselineStore(settings.resolved_ml_baseline_dir)
+    store.load_all()
+
+    typer.echo(
+        json.dumps(
+            {
+                "enabled": settings.ml_enabled,
+                "thresholds": {
+                    "supervised_block": settings.ml_supervised_block,
+                    "supervised_log": settings.ml_supervised_log,
+                    "baseline_block": settings.ml_baseline_block,
+                    "baseline_log": settings.ml_baseline_log,
+                    "require_agreement": settings.ml_require_agreement,
+                },
+                "supervised": model.metadata,
+                "model_path": str(settings.resolved_ml_model_path),
+                "baselines": {
+                    "dir": str(settings.resolved_ml_baseline_dir),
+                    "sites": store.site_ids(),
+                },
+            },
+            indent=2,
+            default=str,
+        )
+    )
+
+
+@ml_app.command("train")
+def ml_train(
+    corpus: Path = typer.Argument(..., exists=True, readable=True, help="JSONL corpus"),  # noqa: B008
+    output: Path | None = typer.Option(None, "--output", help="Where to write the model"),  # noqa: B008
+    epochs: int = typer.Option(20, "--epochs", min=1, max=500),  # noqa: B008
+    lr: float = typer.Option(0.1, "--lr", min=0.0001, max=10.0),  # noqa: B008
+    l2: float = typer.Option(1e-4, "--l2", min=0.0),  # noqa: B008
+    seed: int = typer.Option(0, "--seed"),  # noqa: B008
+) -> None:
+    """Train the supervised model from a JSONL corpus of {"value":..., "label":0|1}."""
+    from pillar.waf.ml.supervised import SupervisedModel
+
+    settings, _cache, _db, _vault = _ctx()
+    samples: list[tuple[str, int]] = []
+    for lineno, line in enumerate(corpus.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            row = json.loads(line)
+            samples.append((str(row["value"]), int(row["label"])))
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            typer.secho(f"line {lineno}: skipped ({exc})", fg=typer.colors.YELLOW)
+
+    if not samples:
+        typer.secho("no usable samples in corpus", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+
+    model = SupervisedModel()
+    model.train(samples, epochs=epochs, lr=lr, l2=l2, seed=seed)
+    metrics = model.evaluate(samples)
+
+    target = output or settings.resolved_ml_model_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    model.save(target)
+
+    typer.echo(json.dumps({"samples": len(samples), "metrics": metrics}, indent=2))
+    typer.secho(f"model written to {target}", fg=typer.colors.GREEN)
+
+
+@ml_app.command("baseline")
+def ml_baseline(
+    site: str = typer.Argument(..., help="Site id (vhost) to build a baseline for"),  # noqa: B008
+    corpus: Path = typer.Argument(..., exists=True, readable=True, help="JSONL of benign requests"),  # noqa: B008
+    min_samples: int = typer.Option(50, "--min-samples", min=1),  # noqa: B008
+) -> None:
+    """Build a per-site baseline from a JSONL corpus of benign {"param":..., "value":...}."""
+    from pillar.waf.ml.baseline import SiteBaseline
+
+    settings, _cache, _db, _vault = _ctx()
+    baseline = SiteBaseline(site, min_samples=min_samples)
+    observed = 0
+    for lineno, line in enumerate(corpus.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            row = json.loads(line)
+            baseline.observe(str(row["param"]), str(row["value"]))
+            observed += 1
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            typer.secho(f"line {lineno}: skipped ({exc})", fg=typer.colors.YELLOW)
+
+    target = settings.resolved_ml_baseline_dir / f"{site}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    baseline.save(target)
+
+    typer.echo(json.dumps({"site": site, "observed": observed, "stats": baseline.stats()}, indent=2, default=str))
+    typer.secho(f"baseline written to {target}", fg=typer.colors.GREEN)
 
 
 @quarantine_app.command("list")

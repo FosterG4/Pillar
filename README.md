@@ -5,8 +5,8 @@ website malware using free crowd-sourced threat intelligence (MalwareBazaar,
 AlienVault OTX) plus YARA rules and behavior heuristics, with a PHP-based WAF
 sensor for runtime protection.
 
-> **Status**: Phases 0–4 complete (scaffold, intel pipeline, scanner,
-> remediation, WAF). See `docs/` for the roadmap.
+> **Status**: Phases 0–4 and 7 complete (scaffold, intel pipeline, scanner,
+> remediation, WAF, ML detection). See `docs/` for the roadmap.
 
 ## Components
 
@@ -21,6 +21,7 @@ sensor for runtime protection.
 | WAF rule engine | `pillar/waf/` | ✅ working |
 | WAF PHP sensor (Phase 4A) | `waf/php-sensor/` | ✅ working |
 | WAF C extension (Phase 4B) | `waf/ext/` | ✅ working |
+| ML detection (Phase 7) | `pillar/waf/ml/` | ✅ working |
 | REST API | `pillar/api/` | planned |
 | cPanel/WHM plugins | `cpanel/` | planned |
 
@@ -65,6 +66,30 @@ pillar scan C:\websites\site1 --quarantine
 pillar quarantine list
 pillar quarantine restore <record-id>
 ```
+
+## Machine-learning detection
+
+Pillar uses the same two-model design as open-appsec: an **offline-trained
+supervised model** shipped with the product, plus an **unsupervised baseline**
+built in real time from each site's own traffic. Both are pure Python and both
+model files are inspectable JSON.
+
+```bash
+# Model and baseline status
+pillar waf ml status
+
+# Inspect one value through rules + both models
+pillar waf inspect --value "1' UNION SELECT password FROM users--"
+
+# Train your own supervised model
+pillar waf ml train corpus.jsonl --epochs 50
+
+# Build a per-site baseline from benign traffic
+pillar waf ml baseline shop.example.com benign.jsonl
+```
+
+See [docs/ml-model.md](docs/ml-model.md) for the feature set, scoring formulas,
+thresholds, rollout procedure and privacy stance.
 
 ## Threat intel feeds
 

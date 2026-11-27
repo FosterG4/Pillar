@@ -269,19 +269,17 @@ def test_load_or_seed_none_path() -> None:
 # ----------------------------------------------------------------------
 # evaluate
 # ----------------------------------------------------------------------
-def test_evaluate_hand_computed() -> None:
-    model = SupervisedModel()
-    model.train([("bad", 1), ("good", 0)], epochs=100, lr=1.0)
-    # Force a known decision boundary by using explicit thresholds.
-    samples = [("bad", 1), ("bad", 1), ("bad", 0), ("good", 0), ("good", 1), ("good", 0)]
-    metrics = evaluate(model, samples, threshold=0.5)
-    tp, fp, tn, fn = metrics["tp"], metrics["fp"], metrics["tn"], metrics["fn"]
-    assert tp + fp + tn + fn == len(samples)
-    assert metrics["accuracy"] == (tp + tn) / len(samples)
-    if tp + fp:
-        assert metrics["precision"] == tp / (tp + fp)
-    if tp + fn:
-        assert metrics["recall"] == tp / (tp + fn)
+def test_evaluate_threshold_changes_metrics() -> None:
+    model = build_seed_model()
+    samples = [("hello world", 0), ("' OR 1=1 --", 1)]
+    strict = evaluate(model, samples, threshold=1.0)
+    assert strict["tp"] == 0 and strict["fn"] == 1
+    assert strict["tn"] == 1 and strict["fp"] == 0
+    assert strict["recall"] == 0.0
+
+    loose = evaluate(model, samples, threshold=0.0)
+    assert loose["tp"] == 1 and loose["fp"] == 1
+    assert loose["precision"] == 0.5
 
 
 def test_evaluate_exact_metrics() -> None:

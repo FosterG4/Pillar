@@ -18,7 +18,7 @@ corrupt model must never take a site down.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 
 from pillar.logging_setup import get_logger
@@ -29,7 +29,7 @@ from pillar.waf.rules import RuleEngine, WafHit
 log = get_logger(__name__)
 
 
-class Action(str, Enum):
+class Action(StrEnum):
     """Recommended action for a detection."""
 
     ALLOW = "allow"
@@ -249,6 +249,11 @@ class Detector:
         # A high-severity rule hit is authoritative.
         if cfg.rules_block and any(h.severity == "high" for h in rule_hits):
             return Detection(1.0, Action.BLOCK, signals, rule_hits, anomalies)
+
+        # No signal at all: allow. Without this guard a log threshold of 0.0
+        # would log every request, including ones no model scored.
+        if not signals:
+            return Detection(0.0, Action.ALLOW, signals, rule_hits, anomalies)
 
         sup = [s for s in signals if s.kind == "supervised"]
         base = [s for s in signals if s.kind == "baseline"]
