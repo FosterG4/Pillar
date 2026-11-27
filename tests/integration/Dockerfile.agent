@@ -1,0 +1,44 @@
+# Pillar agent image for the integration stack.
+#
+# Installs the package from the repository root with the `api` and `yara`
+# extras and nothing else: no dev dependencies, no test tooling. The tests run
+# on the host and talk to this container over HTTP.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# openssl is needed by the feeds container, not this one; curl is used by the
+# compose healthcheck.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Copy only what the build needs so a source edit does not invalidate the
+# dependency layer.
+COPY pyproject.toml README.md ./
+COPY pillar ./pillar
+
+RUN pip install ".[api,yara]"
+
+# The agent's detector loads its rule pack from ``pillar/waf/rules`` (see
+# ``pillar.api.deps.build_state``), but the pack ships at the repository root
+# under ``waf/rules``. Place it where the installed package looks for it so the
+# integration stack exercises the real deterministic rules, not ML alone.
+COPY waf/rules /usr/local/lib/python3.12/site-packages/pillar/waf/rules
+
+# The fake cPanel tree the entrypoint seeds into the shared /home volume.
+COPY tests/integration/fixtures/cpanel_tree /fixtures/cpanel_tree
+
+# The harness scripts are mounted at /src by compose; the entrypoint lives in
+# the image so `docker compose run agent ...` works without the mount too.
+COPY tests/integration/docker/agent-entrypoint.sh /usr/local/bin/agent-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/agent-entrypoint.sh
+
+EXPOSE 8410 8411
+
+ENTRYPOINT ["/usr/local/bin/agent-entrypoint.sh"]

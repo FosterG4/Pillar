@@ -20,6 +20,7 @@ from __future__ import annotations
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
@@ -82,6 +83,17 @@ All endpoints except `/health` require `Authorization: Bearer <token>`.
 
 def _state(request: Request) -> AppState:
     return deps.get_state(request)
+
+
+def _sha256_file(path: Path) -> str:
+    """Stream a file through SHA-256."""
+    import hashlib
+
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1 << 20):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def _require_db(state: AppState) -> None:
@@ -227,6 +239,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         models: list[ScanResultModel] = []
         for result in results:
             counts[result.verdict.value] = counts.get(result.verdict.value, 0) + 1
+            sha: str | None = None
+            if result.verdict.value != "clean":
+                # Persist non-clean results so /findings and the cPanel plugins
+                # can show them. A clean scan is not a finding.
+                try:
+                    sha = _sha256_file(target if target.is_file() else Path(result.path))
+                except OSError:
+                    sha = None
+                if state.db is not None:
+                    try:
+                        state.db.save_finding(
+                            str(result.path),
+                            result.verdict.value,
+                            list(result.reasons),
+                            sha,
+                            scan_type="api",
+                        )
+                    except Exception:
+                        log.exception("failed to persist a finding for %s", result.path)
             models.append(
                 ScanResultModel(
                     path=str(result.path),
@@ -235,6 +266,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     yara_rules=list(result.yara_rules),
                     heuristic_hits=list(getattr(result, "heuristic_hits", []) or []),
                     duration_ms=int((time.monotonic() - started) * 1000),
+                    sha256=sha,
                 )
             )
 

@@ -1,0 +1,25 @@
+# Mock abuse.ch feed server for the integration stack.
+#
+# Serves the canned feeds over plain HTTP on 9000 and over TLS on 443, because
+# the agent's intel clients hard-code https:// URLs. The throwaway CA is
+# generated at startup into the shared `certs` volume.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY tests/integration/mock_feed_server.py /app/mock_feed_server.py
+COPY tests/integration/fixtures/mock_feeds /app/fixtures/mock_feeds
+COPY tests/integration/docker/feeds-entrypoint.sh /usr/local/bin/feeds-entrypoint.sh
+
+RUN chmod 0755 /usr/local/bin/feeds-entrypoint.sh
+
+EXPOSE 9000 443
+
+ENTRYPOINT ["/usr/local/bin/feeds-entrypoint.sh"]

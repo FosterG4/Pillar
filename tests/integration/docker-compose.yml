@@ -1,0 +1,114 @@
+# Pillar integration stack: a fake cPanel server in three containers.
+#
+#   agent  — the Pillar REST API (uvicorn) plus the /api/v1 + /waf/event shim
+#   php    — the PHP WAF sensor in front of a fake web root, block + monitor
+#   feeds  — canned abuse.ch feeds over HTTP and HTTPS
+#
+# The agent and PHP containers share the `home` volume, so a file the agent
+# quarantines disappears from the web root the PHP container serves.
+#
+#   docker compose up -d --wait
+#   pytest tests/integration -v
+#   docker compose down -v
+#
+# The project name is pinned so the tests can find the containers regardless of
+# the directory they are started from.
+
+name: pillar-integration
+
+services:
+  agent:
+    build:
+      context: ../..
+      dockerfile: tests/integration/Dockerfile.agent
+    image: pillar-integration-agent:latest
+    environment:
+      PILLAR_API_TOKEN: ${PILLAR_API_TOKEN:-integration-token-0123456789abcdef}
+      PILLAR_STATE_DIR: /var/lib/pillar
+      PILLAR_MODE: detect-only
+      PILLAR_API_SCAN_ROOTS: /home:/var/www:/tmp
+      PILLAR_ML_ENABLED: "true"
+      # A throwaway key: the mock feed server ignores it, but the intel clients
+      # only enable the MalwareBazaar and URLhaus feeds when one is configured.
+      PILLAR_MALWAREBAZAAR_AUTH_KEY: integration-mock-auth-key
+      # The intel clients hard-code the abuse.ch hostnames; the feeds container
+      # answers for them over TLS with a throwaway CA.
+      SSL_CERT_FILE: /certs/mock-ca.pem
+      PILLAR_IT_SHIM_PORT: "8411"
+    volumes:
+      - home:/home
+      - state:/var/lib/pillar
+      - certs:/certs:ro
+      - ./:/src:ro
+    ports:
+      - "8410:8410"
+      - "8411:8411"
+    depends_on:
+      feeds:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8410/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 10s
+
+  php:
+    build:
+      context: ../..
+      dockerfile: tests/integration/Dockerfile.php
+    image: pillar-integration-php:latest
+    environment:
+      PILLAR_AGENT_URL: http://agent:8411
+      PILLAR_API_TOKEN: ${PILLAR_API_TOKEN:-integration-token-0123456789abcdef}
+      PILLAR_WAF_ML: "1"
+      PILLAR_WAF_ML_TIMEOUT_MS: "1000"
+      PILLAR_WAF_SITE: integration.test
+      PILLAR_DOCROOT: /home/alice/public_html
+    volumes:
+      - home:/home
+      - logs:/var/log/pillar
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    depends_on:
+      agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8080/__health') === false ? 1 : 0);"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+
+  feeds:
+    build:
+      context: ../..
+      dockerfile: tests/integration/Dockerfile.feeds
+    image: pillar-integration-feeds:latest
+    environment:
+      CERT_DIR: /certs
+    volumes:
+      - certs:/certs
+    ports:
+      - "9000:9000"
+    # The agent's intel clients resolve the real abuse.ch hostnames; point them
+    # at this container instead of the internet.
+    networks:
+      default:
+        aliases:
+          - mb-api.abuse.ch
+          - yaraify.abuse.ch
+          - urlhaus-api.abuse.ch
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+
+volumes:
+  home:
+  state:
+  certs:
+  logs:
