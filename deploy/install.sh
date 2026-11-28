@@ -47,6 +47,30 @@ run() {
     "$@"
 }
 
+# A service that refuses to start must not abort the install.
+#
+# `set -eu` plus a bare `systemctl enable --now` means one unhappy unit turns a
+# successful installation into exit 1, after the venv, config and units are
+# already in place. The operator is then left with a half-reported failure and
+# no summary. Start units individually, report what did not come up, and keep
+# going: everything the install promised is already installed, and the failing
+# unit's own status output says why.
+started_units=
+failed_units=
+start_unit() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  [dry-run] systemctl enable --now %s\n' "$1"
+        return 0
+    fi
+    if run systemctl enable --now "$1" >/dev/null 2>&1; then
+        ok "started $1"
+        started_units="$started_units $1"
+    else
+        warn "$1 did not start (see: systemctl status $1)"
+        failed_units="$failed_units $1"
+    fi
+}
+
 usage() {
     cat <<'EOF'
 Pillar installer
@@ -126,10 +150,69 @@ for cand in python3.13 python3.12 python3.11 python3; do
     fi
 done
 if [ -n "$PYTHON" ]; then
-    ok "python: $PYTHON ($("$PYTHON" -c 'import platform; print(platform.python_version())'))"
+    ok "system python: $PYTHON ($("$PYTHON" -c 'import platform; print(platform.python_version())'))"
 else
-    warn "no Python >= 3.11 found; will try to install python3"
+    warn "no system Python >= 3.11; the bundle below covers this"
 fi
+
+# ---------------------------------------------------------------------------
+# bundled Python
+# ---------------------------------------------------------------------------
+# Pillar must install identically on AlmaLinux/Rocky 8-9 (Python 3.9),
+# CloudLinux 8-9 (3.9), Ubuntu 22.04 (3.10), Debian 12 (3.11) and their newer
+# releases. Several of those cannot satisfy `requires-python = ">=3.11"` from
+# the distro, and Debian/Ubuntu mark the system interpreter EXTERNALLY-MANAGED
+# so pip refuses to touch it. Depending on the OS Python therefore means "works
+# on some hosts".
+#
+# Instead the installer ships its own CPython (python-build-standalone): a
+# relocatable build that runs on glibc >= 2.17, needs no system packages, and
+# is identical across every supported distro. The OS Python is not used at all
+# when the bundle is present, so a distro upgrade cannot break the agent.
+PYBUNDLE_VER=3.12.8
+PYBUNDLE_REL=20241206
+PYBUNDLE_DIR="$PREFIX/python"
+
+python_bundle_url() {
+    # Map uname -m to the python-build-standalone target triple.
+    case "$(uname -m)" in
+        x86_64|amd64)  _arch=x86_64-unknown-linux-gnu ;;
+        aarch64|arm64) _arch=aarch64-unknown-linux-gnu ;;
+        *) return 1 ;;
+    esac
+    printf 'https://github.com/astral-sh/python-build-standalone/releases/download/%s/cpython-%s+%s-%s-install_only.tar.gz' \
+        "$PYBUNDLE_REL" "$PYBUNDLE_VER" "$PYBUNDLE_REL" "$_arch"
+}
+
+install_python_bundle() {
+    [ "$DRY_RUN" -eq 1 ] && { printf '  [dry-run] install bundled python %s into %s\n' "$PYBUNDLE_VER" "$PYBUNDLE_DIR"; return 0; }
+    if [ -x "$PYBUNDLE_DIR/python/bin/python3" ]; then
+        ok "bundled python already present: $("$PYBUNDLE_DIR/python/bin/python3" -V 2>&1)"
+        return 0
+    fi
+    url=$(python_bundle_url) || { warn "unsupported architecture $(uname -m); cannot bundle Python"; return 1; }
+    say "downloading bundled Python $PYBUNDLE_VER ($(uname -m))"
+    tmp=$(mktemp -d)
+    # curl or wget: at least one exists on every supported distro.
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 -o "$tmp/py.tgz" "$url" || { warn "bundle download failed"; rm -rf "$tmp"; return 1; }
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$tmp/py.tgz" "$url" || { warn "bundle download failed"; rm -rf "$tmp"; return 1; }
+    else
+        warn "neither curl nor wget is available"; rm -rf "$tmp"; return 1
+    fi
+    mkdir -p "$PYBUNDLE_DIR"
+    tar -xzf "$tmp/py.tgz" -C "$PYBUNDLE_DIR" || { warn "bundle extract failed"; rm -rf "$tmp"; return 1; }
+    rm -rf "$tmp"
+    if [ -x "$PYBUNDLE_DIR/python/bin/python3" ]; then
+        "$PYBUNDLE_DIR/python/bin/python3" -c 'import venv, ssl, sqlite3' \
+            || warn "bundled python is missing a stdlib module"
+        ok "bundled python installed: $("$PYBUNDLE_DIR/python/bin/python3" -V 2>&1)"
+        return 0
+    fi
+    warn "bundle extracted but no interpreter found"
+    return 1
+}
 
 # cPanel detection — the WAF sensor is a PHP extension built with EA4's phpize.
 if [ -x /usr/local/cpanel/cpanel ]; then
@@ -158,25 +241,38 @@ install_pkgs() {
     esac
 }
 
-if [ -z "$PYTHON" ]; then
-    say "installing python3"
+# Prefer the bundled interpreter. Fall back to the system one only if the
+# download fails, so an air-gapped host with a modern Python still works.
+PYTHON_IS_BUNDLED=0
+if install_python_bundle; then
+    PYTHON="$PYBUNDLE_DIR/python/bin/python3"
+    PYTHON_IS_BUNDLED=1
+elif [ -n "$PYTHON" ]; then
+    warn "using the system Python ($PYTHON) instead of the bundled one"
+    if ! "$PYTHON" -c 'import venv' 2>/dev/null; then
+        say "installing python3-venv"
+        install_pkgs python3-venv || warn "could not install python3-venv"
+    fi
+else
+    say "installing python3 from the distro"
     case "$PKG_MGR" in
-        dnf|yum) install_pkgs python3 python3-pip ;;
+        dnf|yum) install_pkgs python3 python3-pip python3-virtualenv ;;
         apt-get) install_pkgs python3 python3-venv python3-pip ;;
         *) die "cannot install Python automatically; install python3 >= 3.11" ;;
     esac
     PYTHON=python3
+    warn "system Python may be older than 3.11; Pillar requires 3.11+"
 fi
-
-# venv module is a separate package on Debian/Ubuntu.
-if ! "$PYTHON" -c 'import venv' 2>/dev/null; then
-    say "installing python3-venv"
-    install_pkgs python3-venv || warn "could not install python3-venv"
-fi
+# A venv built from the bundle needs no network and no system packages; this
+# also keeps Debian/Ubuntu's EXTERNALLY-MANAGED marker out of the way.
+VENV_PIP_FLAGS=""
 
 # ---------------------------------------------------------------------------
 # service account
 # ---------------------------------------------------------------------------
+# `pillar` stays unprivileged. The one component that must write under /home
+# (and under $STATE_DIR) is pillar-remediate.service, which runs as root; root
+# ignores file ownership, so nothing below is chowned to root.
 if id -u "$SVC_USER" >/dev/null 2>&1; then
     ok "user $SVC_USER exists"
 else
@@ -194,6 +290,8 @@ for d in "$PREFIX" "$PREFIX/bin" "$CONF_DIR" "$STATE_DIR" "$STATE_DIR/quarantine
          "$STATE_DIR/ml/baselines" "$LOG_DIR"; do
     run mkdir -p "$d"
 done
+# $STATE_DIR stays pillar:pillar. pillar-remediate.service runs as root and so
+# can create <state_dir>/remediate.sock here without any ownership change.
 run chown -R "$SVC_USER:$SVC_GROUP" "$STATE_DIR" "$LOG_DIR"
 run chmod 0750 "$STATE_DIR" "$LOG_DIR"
 run chmod 0700 "$STATE_DIR/quarantine"
@@ -207,7 +305,7 @@ VENV="$PREFIX/venv"
 if [ -x "$VENV/bin/python" ]; then
     ok "venv exists: $VENV"
 else
-    say "creating venv: $VENV"
+    say "creating venv: $VENV (interpreter: $("$PYTHON" -V 2>&1))"
     run "$PYTHON" -m venv "$VENV"
 fi
 
@@ -262,7 +360,7 @@ fi
 
 say "installing systemd units"
 for unit in pillar-intel.service pillar-intel.timer pillar-api.service \
-            pillar-watch.service pillar.target; do
+            pillar-remediate.service pillar-watch.service pillar.target; do
     if [ -f "$SCRIPT_DIR/systemd/$unit" ]; then
         run install -m 0644 -o root -g root "$SCRIPT_DIR/systemd/$unit" "$SYSTEMD_DIR/$unit"
     else
@@ -270,26 +368,44 @@ for unit in pillar-intel.service pillar-intel.timer pillar-api.service \
     fi
 done
 
-# `pillar.api.app` is not implemented yet (Phase 5). Starting the unit would
-# just fail, so drop it from the target's Wants until it exists.
+# A partial install can leave `pillar.api.app` unimportable. Starting the unit
+# would then fail forever, so keep it out of the target's Wants until it lands.
+# pillar-remediate.service stays in the list: without it nothing can write under
+# /home, so the helper must always start with the target.
+#
+# The API also fails closed on purpose: `create_app()` raises when
+# PILLAR_API_TOKEN is empty, because an unauthenticated endpoint that can
+# restore malware is worse than no API. A fresh install seeds the token empty,
+# so enabling the unit unconditionally makes `install.sh` exit non-zero on a
+# perfectly good install. Only start the API once a token is actually set;
+# otherwise leave it disabled and tell the operator how to turn it on.
+API_TOKEN_SET=0
+if [ -r "$ENV_FILE" ] && grep -Eq '^PILLAR_API_TOKEN=.+' "$ENV_FILE" 2>/dev/null; then
+    API_TOKEN_SET=1
+fi
 API_OK=0
-if [ "$DRY_RUN" -eq 0 ] && [ -x "$VENV/bin/python" ] \
+if [ "$DRY_RUN" -eq 0 ] && [ "$API_TOKEN_SET" -eq 1 ] && [ -x "$VENV/bin/python" ] \
    && "$VENV/bin/python" -c 'import pillar.api.app' >/dev/null 2>&1; then
     API_OK=1
 fi
 if [ "$API_OK" -eq 1 ]; then
-    ok "pillar.api.app importable; API service enabled"
+    ok "pillar.api.app importable and PILLAR_API_TOKEN set; API service enabled"
     run rm -f "$SYSTEMD_DIR/pillar.target.d/10-no-api.conf"
 else
-    warn "pillar.api.app not importable (Phase 5 pending); API service will not be started"
+    if [ "$API_TOKEN_SET" -ne 1 ]; then
+        warn "PILLAR_API_TOKEN is empty; API service stays disabled (it fails closed)"
+        warn "  set it in $ENV_FILE, then: systemctl enable --now pillar-api.service"
+    else
+        warn "pillar.api.app not importable (partial install); API service will not be started"
+    fi
     run mkdir -p "$SYSTEMD_DIR/pillar.target.d"
     if [ "$DRY_RUN" -eq 0 ]; then
         cat > "$SYSTEMD_DIR/pillar.target.d/10-no-api.conf" <<'EOF'
-# Written by install.sh: pillar.api.app does not exist yet, so keep the API
-# unit out of the target to avoid a permanently failed service.
+# Written by install.sh: the API is either not importable or has no token, so
+# keep the unit out of the target to avoid a permanently failed service.
 [Unit]
 Wants=
-Wants=pillar-intel.timer pillar-watch.service
+Wants=pillar-intel.timer pillar-remediate.service pillar-watch.service
 EOF
         ok "wrote $SYSTEMD_DIR/pillar.target.d/10-no-api.conf"
     else
@@ -321,13 +437,21 @@ fi
 if [ "$HAVE_SYSTEMD" -eq 1 ]; then
     say "enabling services"
     run systemctl daemon-reload
-    run systemctl enable --now pillar-intel.timer
-    run systemctl enable --now pillar-watch.service
+    start_unit pillar-intel.timer
+    # The helper first: it creates <state_dir>/remediate.sock, and the watcher
+    # and API delegate every write under /home to it. Starting them first would
+    # leave them with no way to remediate until the socket appears.
+    start_unit pillar-remediate.service
+    start_unit pillar-watch.service
     if [ "$API_OK" -eq 1 ]; then
-        run systemctl enable --now pillar-api.service
+        start_unit pillar-api.service
     fi
     run systemctl enable pillar.target
     ok "pillar.target enabled"
+    if [ -n "$failed_units" ]; then
+        warn "these units did not start:$failed_units"
+        warn "the install itself succeeded; inspect each with: systemctl status <unit>"
+    fi
 else
     warn "skipped systemctl enable (systemd unavailable)"
 fi
@@ -353,8 +477,12 @@ Next steps:
 
   3. Check the services:
        ${C_BLU}systemctl status pillar.target${C_OFF}
+       ${C_BLU}systemctl status pillar-remediate.service${C_OFF}
        ${C_BLU}systemctl status pillar-watch.service${C_OFF}
        ${C_BLU}journalctl -u pillar-watch -f${C_OFF}
+     pillar-remediate.service is the privileged helper (root, socket only). It
+     is the only process that writes under /home; watch and api delegate to it
+     over $STATE_DIR/remediate.sock.
 
   4. Review findings before enabling remediation:
        ${C_BLU}$PREFIX/venv/bin/pillar quarantine list${C_OFF}

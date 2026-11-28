@@ -858,7 +858,8 @@ After cleaning an incident, rebuild that site's baseline from a fresh corpus.
 ### Health check
 
 ```bash
-systemctl is-active pillar.target pillar-api.service pillar-watch.service
+systemctl is-active pillar.target pillar-api.service pillar-watch.service \
+                         pillar-remediate.service
 curl -s http://127.0.0.1:8410/health | jq
 /opt/pillar/venv/bin/pillar intel status | jq '.sync_state'
 /opt/pillar/venv/bin/pillar waf ml status | jq '.baselines.sites'
@@ -866,6 +867,33 @@ curl -s http://127.0.0.1:8410/health | jq
 
 `/health` reports `components.yara`, `components.ml` and `components.intel` as
 booleans. A `false` there is the fastest way to spot a degraded install.
+
+### The privileged remediation helper
+
+`pillar-remediate.service` is the only Pillar process that writes under `/home`.
+The watcher and API run unprivileged and cannot touch customer web roots, so
+they forward quarantine/clean/restore to this helper over a unix socket.
+
+```bash
+systemctl status pillar-remediate.service
+ls -l /var/lib/pillar/remediate.sock     # expect: srw-rw---- root pillar
+journalctl -u pillar-remediate -f
+```
+
+**If remediation silently does nothing** — files are found but never
+quarantined, and the log says `skipped: no cleaner configured` — the socket is
+the cause. Check, in order:
+
+1. `systemctl is-active pillar-remediate.service` — if it is crash-looping,
+   `journalctl -u pillar-remediate` names the reason. A `226/NAMESPACE` error
+   means a `ReadWritePaths=` entry names a directory that does not exist; the
+   optional web roots must be written with a leading `-`.
+2. `ls -l /var/lib/pillar/remediate.sock` — it must exist and be `root:pillar`
+   mode `0660`. If it is `root:root`, the helper could not resolve the `pillar`
+   group and the clients get `EACCES`.
+3. The helper has no network access by design
+   (`RestrictAddressFamilies=AF_UNIX`); it is not supposed to reach anything
+   except its socket.
 
 ---
 
@@ -1064,6 +1092,7 @@ Every command in `pillar/cli.py`.
 | `pillar remediate cron` | `--dir` (default `/var/spool/cron`), `--apply` | Find (and optionally remove) suspicious cron entries |
 | `pillar remediate processes` | `--kill` | Find (and optionally kill) suspicious processes |
 | `pillar remediate wordpress PATH` | `--apply` | Audit (and optionally update) a WordPress install |
+| `pillar remediate-serve` | `--socket` (default `<state_dir>/remediate.sock`), `--allow-root` (repeatable) | Run the privileged remediation helper. Started by `pillar-remediate.service`; not meant to be run by hand |
 | `pillar waf inspect` | `--param` (default `q`), `--value` (required), `--site`, `--rules-dir` | Score one value through rules + both models |
 | `pillar waf ml status` | — | Supervised model and baseline status |
 | `pillar waf ml train CORPUS` | `--output`, `--epochs`, `--lr`, `--l2`, `--seed` | Train the supervised model |

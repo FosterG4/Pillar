@@ -75,7 +75,8 @@ fi
 if [ "$HAVE_SYSTEMD" -eq 1 ]; then
     say "stopping and disabling services"
     run systemctl disable --now pillar.target || warn "pillar.target was not enabled"
-    for unit in pillar-api.service pillar-watch.service pillar-intel.timer pillar-intel.service; do
+    for unit in pillar-api.service pillar-watch.service pillar-remediate.service \
+                pillar-intel.timer pillar-intel.service; do
         run systemctl disable --now "$unit" || warn "$unit was not enabled"
     done
     run systemctl stop pillar.target || true
@@ -83,7 +84,7 @@ fi
 
 say "removing systemd units"
 for unit in pillar-intel.service pillar-intel.timer pillar-api.service \
-            pillar-watch.service pillar.target; do
+            pillar-remediate.service pillar-watch.service pillar.target; do
     run rm -f "/etc/systemd/system/$unit"
 done
 run rm -rf /etc/systemd/system/pillar.target.d

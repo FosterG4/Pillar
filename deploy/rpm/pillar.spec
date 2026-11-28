@@ -22,7 +22,8 @@ free crowd-sourced threat intelligence (MalwareBazaar, AlienVault OTX, YARAify,
 URLhaus) plus YARA rules, behaviour heuristics and a machine-learning WAF.
 
 This package installs the agent, its systemd units (intel sync timer, local
-REST API, real-time file watcher), logrotate and tmpfiles configuration.
+REST API, real-time file watcher, privileged remediation helper), logrotate
+and tmpfiles configuration.
 
 The WAF PHP sensor is a separate PHP extension built against EasyApache 4; see
 waf/ext/README.md.
@@ -53,11 +54,12 @@ install -m 0644 deploy/config/pillar.env.example \
 
 
 # systemd units.
-install -m 0644 deploy/systemd/pillar-intel.service %{buildroot}%{_unitdir}/
-install -m 0644 deploy/systemd/pillar-intel.timer   %{buildroot}%{_unitdir}/
-install -m 0644 deploy/systemd/pillar-api.service   %{buildroot}%{_unitdir}/
-install -m 0644 deploy/systemd/pillar-watch.service %{buildroot}%{_unitdir}/
-install -m 0644 deploy/systemd/pillar.target        %{buildroot}%{_unitdir}/
+install -m 0644 deploy/systemd/pillar-intel.service     %{buildroot}%{_unitdir}/
+install -m 0644 deploy/systemd/pillar-intel.timer       %{buildroot}%{_unitdir}/
+install -m 0644 deploy/systemd/pillar-api.service       %{buildroot}%{_unitdir}/
+install -m 0644 deploy/systemd/pillar-remediate.service %{buildroot}%{_unitdir}/
+install -m 0644 deploy/systemd/pillar-watch.service     %{buildroot}%{_unitdir}/
+install -m 0644 deploy/systemd/pillar.target            %{buildroot}%{_unitdir}/
 
 # logrotate + tmpfiles.
 install -m 0644 deploy/logrotate/pillar      %{buildroot}%{_sysconfdir}/logrotate.d/pillar
@@ -92,6 +94,9 @@ systemd-tmpfiles --create /usr/lib/tmpfiles.d/pillar.conf >/dev/null 2>&1 || tru
 systemctl daemon-reload >/dev/null 2>&1 || true
 systemctl enable pillar.target >/dev/null 2>&1 || true
 systemctl enable pillar-intel.timer >/dev/null 2>&1 || true
+# The helper is the only writer under /home; it creates the socket the
+# unprivileged watcher and API delegate remediation to.
+systemctl enable pillar-remediate.service >/dev/null 2>&1 || true
 systemctl enable pillar-watch.service >/dev/null 2>&1 || true
 exit 0
 
@@ -100,6 +105,7 @@ if [ "$1" -eq 0 ]; then
     systemctl disable --now pillar.target >/dev/null 2>&1 || true
     systemctl disable --now pillar-intel.timer >/dev/null 2>&1 || true
     systemctl disable --now pillar-watch.service >/dev/null 2>&1 || true
+    systemctl disable --now pillar-remediate.service >/dev/null 2>&1 || true
     systemctl disable --now pillar-api.service >/dev/null 2>&1 || true
 fi
 exit 0
@@ -124,6 +130,7 @@ exit 0
 %attr(0644,root,root) %{_unitdir}/pillar-intel.service
 %attr(0644,root,root) %{_unitdir}/pillar-intel.timer
 %attr(0644,root,root) %{_unitdir}/pillar-api.service
+%attr(0644,root,root) %{_unitdir}/pillar-remediate.service
 %attr(0644,root,root) %{_unitdir}/pillar-watch.service
 %attr(0644,root,root) %{_unitdir}/pillar.target
 

@@ -3,8 +3,9 @@ Description=Pillar REST API (local cPanel plugin backend)
 Documentation=https://github.com/FosterG4/Pillar
 After=network.target
 PartOf=pillar.target
-# NOTE: `pillar.api.app` is not implemented yet (Phase 5). Until it lands this
-# unit exits immediately; the start-rate limit below stops it from looping.
+# Remediation is delegated to pillar-remediate.service over
+# <state_dir>/remediate.sock: this unit is unprivileged, so /home stays
+# read-only here and every write happens in the privileged helper.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

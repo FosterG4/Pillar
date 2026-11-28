@@ -15,10 +15,11 @@
 # Paths are relative to the source tree root (the directory containing
 # pyproject.toml), which is what `dpkg-buildpackage` uses as its build root.
 
-deploy/systemd/pillar-intel.service   lib/systemd/system/
-deploy/systemd/pillar-intel.timer     lib/systemd/system/
-deploy/systemd/pillar-api.service     lib/systemd/system/
-deploy/systemd/pillar.target          lib/systemd/system/
+deploy/systemd/pillar-intel.service     lib/systemd/system/
+deploy/systemd/pillar-intel.timer       lib/systemd/system/
+deploy/systemd/pillar-api.service       lib/systemd/system/
+deploy/systemd/pillar-remediate.service lib/systemd/system/
+deploy/systemd/pillar.target            lib/systemd/system/
 
 deploy/logrotate/pillar               etc/logrotate.d/
 deploy/tmpfiles/pillar.conf           usr/lib/tmpfiles.d/

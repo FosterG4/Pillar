@@ -61,8 +61,13 @@ case "$1" in
             systemctl daemon-reload >/dev/null 2>&1 || true
             systemctl enable pillar.target >/dev/null 2>&1 || true
             systemctl enable pillar-intel.timer >/dev/null 2>&1 || true
+            # The helper creates <state_dir>/remediate.sock and is the only
+            # process that writes under /home; watch and api delegate to it.
+            systemctl enable pillar-remediate.service >/dev/null 2>&1 || true
             systemctl enable pillar-watch.service >/dev/null 2>&1 || true
-            # pillar.api.app is not implemented yet (Phase 5); do not enable it.
+            # pillar-api.service is not enabled here: the API refuses to start
+            # until PILLAR_API_TOKEN is set, and the env file is seeded empty.
+            # Enable it once the operator has generated the token.
         fi
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)

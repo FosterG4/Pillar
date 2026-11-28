@@ -61,6 +61,7 @@ What an attacker would want, in rough order of value.
 | Plugins → agent | loopback HTTP | Bearer token; `0600` config files |
 | Hooks → agent | loopback HTTP | Bearer token; 3 s timeout; `exit 0` always |
 | Agent → internet | outbound HTTPS | Only the six feed hosts; no inbound listener |
+| Watcher/API → helper | unix socket | `root:pillar` `0660`, `SO_PEERCRED` uid/gid check, 4 fixed operations, path allowlist |
 | Agent → `/home` | read | `ProtectHome=read-only` on all units; `ReadOnlyPaths=/home` additionally on `pillar-watch.service` |
 | Agent → `/var/lib/pillar` | read/write | `ReadWritePaths=/var/lib/pillar /var/log/pillar` |
 
@@ -281,7 +282,34 @@ learned.
 
 **Implementation:** `deploy/systemd/pillar-*.service`.
 
-All three services run as `pillar:pillar` with:
+The three detection/control services (`pillar-watch`, `pillar-api`,
+`pillar-intel`) run as the unprivileged `pillar:pillar` with the directives
+below. They are **read-only** on `/home`.
+
+The fourth unit, `pillar-remediate.service`, is deliberately different: it runs
+as **root**, because it is the only component that may write inside customer web
+roots. That capability is boxed in rather than spread across the agent:
+
+| Directive | Effect on the helper |
+|---|---|
+| `RestrictAddressFamilies=AF_UNIX` | **No network at all** — it cannot be reached from outside, only via its unix socket |
+| `ProtectHome=no` | Required; the point of this unit is writing under `/home` |
+| `ReadWritePaths=-/home -/var/www -/srv/www …` | Only these trees are writable; the leading `-` keeps a missing directory from aborting the unit |
+| `NoNewPrivileges=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=yes` | The generic hardening still applies even as root |
+
+It accepts exactly four operations — `ping`, `quarantine`, `clean`, `restore` —
+over `/var/lib/pillar/remediate.sock`, and there is no operation that runs a
+command. Every path is resolved (following symlinks) and must fall inside the
+allowlist, so a compromised unprivileged client cannot turn the helper into an
+arbitrary-file read or write. It also checks `SO_PEERCRED` and refuses any
+uid/gid other than the service account's.
+
+Net effect: compromising the parser, the API token or the ML model gives an
+attacker the unprivileged side, which cannot write to customer files. Reaching
+root additionally requires a hole in the helper's small, deny-by-default
+validate-then-act surface.
+
+The detection services run with:
 
 | Directive | Effect |
 |---|---|

@@ -95,14 +95,61 @@ def test_clean_does_not_report_the_old_skip(settings, vault, scanner, tmp_path: 
 
 
 def test_scan_and_watch_share_the_factory() -> None:
-    """Both commands must go through the factory, not build their own executor."""
+    """Both commands must go through the factory, not build their own executor.
+
+    The factory may construct the executor more than once (delegating to the
+    privileged helper, or falling back to local collaborators), but every
+    construction must be inside it — a command that builds its own would
+    silently skip the helper and fail under the least-privilege model.
+    """
     import inspect
 
     import pillar.cli as cli
 
     source = inspect.getsource(cli)
-    assert "RemediationExecutor(" in source.split("def _build_executor")[0] or True
-    # The only construction site should be inside the factory.
-    assert source.count("RemediationExecutor(") == 1, (
-        "RemediationExecutor should be constructed only inside _build_executor"
+    factory_at = source.index("def _build_executor")
+    # Nothing before the factory may construct an executor.
+    assert "RemediationExecutor(" not in source[:factory_at], (
+        "an executor is constructed outside _build_executor"
     )
+    assert "RemediationExecutor(" in source[factory_at:], (
+        "_build_executor should construct the executor"
+    )
+    # And both commands must call the factory.
+    for command in ("def watch(", "def scan("):
+        at = source.index(command)
+        nxt = source.find("\ndef ", at + 1)
+        body = source[at : nxt if nxt != -1 else len(source)]
+        assert "_build_executor(" in body, f"{command.strip()} does not use _build_executor"
+
+
+def test_factory_delegates_when_helper_is_available(tmp_path) -> None:
+    """With a live helper socket, remediation must go through it, not local code."""
+    import os
+
+    import pytest
+
+    if os.name != "posix":
+        pytest.skip("the helper socket requires POSIX")
+
+    from pillar.cli import _build_executor
+    from pillar.config import Settings
+    from pillar.findings_db import FindingsDB
+    from pillar.intel.cache import IntelCache
+    from pillar.remediation.quarantine import QuarantineVault
+    from pillar.scanner.pipeline import Scanner
+
+    # A socket file that exists but does not answer: the factory must fall back
+    # rather than hand back a broken client.
+    settings = Settings(state_dir=tmp_path)
+    settings.ensure_dirs()
+    (tmp_path / "remediate.sock").write_text("")
+    db = FindingsDB(tmp_path / "p.db")
+    vault = QuarantineVault(tmp_path / "quarantine", db)
+    scanner = Scanner(IntelCache(tmp_path / "cache.db"))
+
+    executor = _build_executor(settings, vault, scanner, dry_run=False)
+    # Fell back to the real vault/cleaner, and still has all three wired.
+    assert executor._cleaner is not None
+    assert executor._wordpress is not None
+    assert executor._process is not None

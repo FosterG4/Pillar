@@ -18,30 +18,89 @@ A self-hosted antimalware + WAF platform for cPanel hosting servers.
 
 ## Phase status
 
+"Done" below means **the component exists and its tests pass** — not "safe to
+run in active mode on a paying customer's site". The distinction matters; see
+the Known gaps section.
+
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Scaffold, config, secrets | ✅ done |
 | 1 | Intel pipeline + hash scanner | ✅ done |
 | 2 | YARA + heuristics + quarantine | ✅ done |
-| 3 | Full remediation | ✅ done |
+| 3 | Full remediation | ⚠️ done, but cleaner corrupts files (see gaps) |
 | 4A | WAF PHP sensor | ✅ done |
 | 4B | WAF C Zend extension | ✅ done |
 | 5 | REST API + cPanel/WHM plugins + hooks | ✅ done |
-| 6 | Packaging, docs, integration tests | ✅ done |
-| 7 | ML detection (dual model) | ✅ done |
+| 6 | Packaging, docs, integration tests | ⚠️ systemd verified; RPM/DEB not installed-tested |
+| 7 | ML detection (dual model) | ✅ done (no precision benchmark) |
+| 8 | Active-mode safety + privilege split (P0/P1 from review) | ✅ done |
 
-**Gate: 958 tests (853 unit + 105 integration), ruff clean, mypy clean (40 files).**
+**Not production-ready for active mode.** Detect-only is safe. Before telling
+anyone otherwise, the Known gaps list must be empty and the OS matrix in
+`README.md` must not contain a "not tested" row.
+
+**Gate: 981 tests (876 unit + 105 integration), ruff clean, mypy clean (41 files).**
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
-23 WHM, 54 user-plugin, 111 deploy.
+23 WHM, 54 user-plugin, 132 deploy (verified on AlmaLinux 10.3 + cPanel 11.138
+and on Debian 12).
 
-**Active mode is safe to enable as of phase 8.** Before it, quarantine ran
-before cleaning, so a repairable file was deleted from the web root while the
-log reported a successful clean (P0-2), the CLI never wired the cleaner so
-`CLEAN` silently skipped (P0-3), and a single heuristic hit was enough to reach
-`MALICIOUS` (P0-4). See the review in `PILLAR-REVIEW-AGENTS.md` and the
-`docs/admin-guide.md` verdict table for the current aggregation rule.
+Phase 8 fixed the three defects that made active mode *actively destructive*:
+quarantine ran before cleaning, so a repairable file was deleted from the web
+root while the log reported a successful clean (P0-2); the CLI never wired the
+cleaner so `CLEAN` silently skipped (P0-3); and a single heuristic hit was
+enough to reach `MALICIOUS` (P0-4). Those are gone — see the review in
+`PILLAR-REVIEW-AGENTS.md` and the `docs/admin-guide.md` verdict table.
+
+That does **not** make active mode production-ready: the cleaner still corrupts
+files (Known gaps above) and several OS rows in the README matrix are untested.
+Detect-only is the supported mode until both are resolved.
+
+### The privilege model (do not undo this)
+
+cPanel web roots are `/home/<user>/public_html`, owned by that account. A
+random system user cannot read them and cannot write them. Pillar therefore
+splits into two trust domains:
+
+| Unit | User | /home | Purpose |
+|---|---|---|---|
+| `pillar-watch.service` | `pillar` | **read-only** | detect + report |
+| `pillar-api.service` | `pillar` | **read-only** | REST control plane |
+| `pillar-intel.service` | `pillar` | none | feed sync |
+| `pillar-remediate.service` | **root** | **read-write** | the only writer |
+
+`pillar-remediate.service` runs `pillar remediate-serve`: it has **no network**
+(`RestrictAddressFamilies=AF_UNIX`), accepts exactly four operations (ping,
+quarantine, clean, restore) over `/var/lib/pillar/remediate.sock`, and validates
+every path against an allowlist before touching it. The socket is `root:pillar`
+mode `0660`; the helper checks `SO_PEERCRED` and refuses any uid/gid but the
+service account's.
+
+Rules for future changes:
+- Never give `pillar-watch` or `pillar-api` write access to `/home`. If a new
+  feature needs to write there, add an operation to the helper instead.
+- Never widen the helper's allowlist to `/` or add an "exec"/"run" operation.
+- Keep `ReadWritePaths` entries for optional web roots prefixed with `-`.
+  A non-optional path that does not exist aborts the unit with
+  `226/NAMESPACE` before `ExecStart` — this really happened on AlmaLinux 10.3
+  and left a crash-loop with no socket.
 
 ### Known gaps
+
+**Cleaner span granularity (open, found while testing P0-1 on real hardware).**
+`detect_injections()` returns the span the *heuristic matched* — for
+`eval($_POST["cmd"]);` that is `eval($_POST`, not the statement. Excising it
+leaves `["cmd"]);` behind: invalid PHP, on a file that previously parsed. In
+active mode the cleaner therefore reports `success=True` while corrupting the
+file. The fix must widen a detected span to a removable statement at excision
+time (keeping `detect_injections` exact, because its callers rely on
+match-precise offsets), and `tests/test_cleaner.py` must be updated: it
+currently asserts `removed_bytes == len(matched span)`, which encodes the buggy
+behaviour. Reproduce with:
+
+```
+python -c "from pillar.remediation.cleaner import detect_injections as d; \
+c='<?php\necho 1;\neval(\$_POST[\"c\"]);\n'; print(d(c))"
+```
 
 The `p8-*` items and the upload-check gap are closed:
 
@@ -262,6 +321,29 @@ perl cpanel/whm-plugin/tests/test_pillar_pm.pl
 
 ## Documentation
 
+### The standing rule: every change updates this file
+
+**Any change to code, packaging, tests or docs updates `AGENTS.md` in the same
+commit.** Not "later", not "in the follow-up PR". If you fix a bug, add a
+feature, change a setting, add a command or discover a gap, the matching
+section here changes too. Specifically:
+
+| If you changed… | Update |
+|---|---|
+| test counts, file counts, gate numbers | the **Gate** line |
+| a phase's scope or status | the **Phase status** table |
+| systemd units, users, permissions | **The privilege model** |
+| a `PILLAR_*` setting | `docs/install.md`, `deploy/config/pillar.env.example` |
+| a CLI command | `docs/admin-guide.md` (command table) |
+| an API route | `docs/api.md` |
+| behaviour operators must know | `docs/admin-guide.md` |
+| a limitation you could not fix | **Known gaps**, with a reproduction |
+
+The numbers in the Gate line are the ones a fresh `pytest -o addopts=`
+prints — never hand-waved, never copied from an older run.
+
+### Verifying the docs
+
 Every doc must be verifiable against the code. Before claiming a doc is done,
 extract the facts mechanically:
 
@@ -273,19 +355,7 @@ extract the facts mechanically:
 
 This check found 13 real bugs. Do not skip it.
 
-## Phase status
-
-| Phase | Scope | Status |
-|---|---|---|
-| 0 | Scaffold, config, secrets | ✅ done |
-| 1 | Intel pipeline + hash scanner | ✅ done |
-| 2 | YARA + heuristics + quarantine | ✅ done |
-| 3 | Full remediation | ✅ done |
-| 4A | WAF PHP sensor | ✅ done |
-| 4B | WAF C Zend extension | ✅ done |
-| 5 | REST API + cPanel/WHM plugins + hooks | ✅ done |
-| 6 | Packaging, docs, integration tests | ✅ done |
-| 7 | ML detection (dual model) | ✅ done |
-
 See [docs/how-it-works.md](docs/how-it-works.md) for the system end to end and
 [docs/ml-model.md](docs/ml-model.md) for the ML design.
+
+Makesure it Support OS : Alamalinux,Debian,Ubuntu,Cloudlinux

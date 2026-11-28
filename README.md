@@ -5,17 +5,47 @@ website malware using free crowd-sourced threat intelligence (MalwareBazaar,
 AlienVault OTX, YARAify, URLhaus) plus YARA rules, behaviour heuristics and two
 machine-learning models, with in-process PHP request blocking.
 
-> **Status**: all phases complete — scaffold, intel pipeline, scanner,
-> remediation, WAF (PHP sensor + C extension), ML detection, REST API,
-> cPanel/WHM plugins, Standardized Hooks, packaging, docs, integration tests.
+> **Status: detect-only is usable; active mode is not production-ready yet.**
 >
-> **Gate**: 460 tests (362 unit + 98 Docker integration), ruff clean, mypy clean.
+> All nine phases have code and tests, and the gate is green — but "phase done"
+> means "the component exists and its tests pass", not "safe to run in active
+> mode on customer sites". Read [Known limitations](#known-limitations) before
+> enabling remediation.
+>
+> **Gate**: 981 tests (876 unit + 105 Docker integration), ruff clean, mypy clean
+> (41 files). Deploy suite 132/132. Verified end to end on **AlmaLinux 10.3 +
+> cPanel 11.138** (installs, uninstalls, purges clean) and **Debian 12**; the
+> installer is additionally exercised on AlmaLinux 8/9 and Ubuntu 22.04/24.04.
+> CloudLinux is RHEL-based and expected to behave like AlmaLinux, but has **not
+> been tested on a real CloudLinux host** — there are no public container images.
 
 **New here? Read [docs/how-it-works.md](docs/how-it-works.md)** — it explains
 what Pillar does, where its threat data comes from, and how every component fits
 together.
 
+## Known limitations
+
+These are real, verified gaps — not a wishlist. Each was reproduced on a real
+host or in a test.
+
+| Area | Limitation | Impact |
+|---|---|---|
+| **Cleaner** | `detect_injections()` returns the span the *heuristic* matched (`eval($_POST`), not the whole statement. Excising it leaves `["cmd"]);` — invalid PHP | **Active mode can leave a file broken while reporting `success=True`.** Use `--mode detect-only`, or quarantine rather than clean, until fixed |
+| **cPanel integration** | The PHP sensor and the C extension are built and tested standalone; they are **not wired into EasyApache 4** by `install.sh` | You must build `pillar_waf.so` per EA4 PHP version yourself (the installer prints the commands) |
+| **Privilege split** | Verified on AlmaLinux + cPanel; the helper needs `SO_PEERCRED`/`AF_UNIX` | Linux only. Not available on Windows or on kernels without unix sockets |
+| **CloudLinux** | No real-host testing; only inferred from RHEL 8/9 compatibility | Treat as beta on CloudLinux |
+| **RPM/DEB** | `rpmbuild`/`dpkg-buildpackage` are exercised by the deploy suite as *spec/control files*, not as installed packages | Untested RPM/DEB installs on a clean host |
+| **Active mode** | No labelled corpus benchmark, no false-positive budget enforced in CI beyond the benign corpus test | Precision on real hosting traffic is unknown |
+
+> **Bottom line:** run Pillar in `detect-only` mode first, review findings, and
+> only then consider active mode per-account (`per_user`). The WAF PHP sensor
+> and C extension are safe to deploy — they fail open by design.
+
 ## Components
+
+"Working" below means the component exists, has tests, and passed the gate. It
+does not by itself mean production-hardened — see
+[Known limitations](#known-limitations).
 
 | Component | Path | Status |
 |---|---|---|
@@ -24,23 +54,48 @@ together.
 | Scanner (hash + YARA + heuristics) | `pillar/scanner/` | ✅ working |
 | Real-time watcher | `pillar/scanner/watcher.py` | ✅ working |
 | Quarantine vault | `pillar/remediation/` | ✅ working |
-| Injection cleaner | `pillar/remediation/cleaner.py` | ✅ working |
+| Injection cleaner | `pillar/remediation/cleaner.py` | ⚠️ **bug: leaves broken PHP** (see limitations) |
 | WordPress remediation | `pillar/remediation/wordpress.py` | ✅ working |
 | Cron / process remediation | `pillar/remediation/process.py` | ✅ working |
 | Policy engine | `pillar/remediation/policy.py` | ✅ working |
+| Privileged remediation helper | `pillar/remediation/privileged.py` | ✅ working (Linux only) |
 | Findings DB | `pillar/findings_db.py` | ✅ working |
 | CLI | `pillar/cli.py` | ✅ working |
 | WAF rule engine | `pillar/waf/rules.py` | ✅ working |
-| WAF PHP sensor (Phase 4A) | `waf/php-sensor/` | ✅ working |
-| WAF C extension (Phase 4B) | `waf/ext/` | ✅ working |
-| ML detection (Phase 7) | `pillar/waf/ml/` | ✅ working |
+| WAF PHP sensor (Phase 4A) | `waf/php-sensor/` | ✅ working (manual EA4 build) |
+| WAF C extension (Phase 4B) | `waf/ext/` | ✅ working (manual EA4 build) |
+| ML detection (Phase 7) | `pillar/waf/ml/` | ✅ working (unbenchmarked) |
 | REST API | `pillar/api/` | ✅ working |
 | Watch registry | `pillar/api/watch_registry.py` | ✅ working |
 | WHM admin plugin | `cpanel/whm-plugin/` | ✅ working |
 | cPanel user plugin | `cpanel/user-plugin/` | ✅ working |
 | Standardized Hooks | `cpanel/hooks/` | ✅ working |
-| Packaging (systemd, RPM, DEB) | `deploy/` | ✅ working |
+| Packaging (systemd, RPM, DEB) | `deploy/` | ⚠️ systemd verified; RPM/DEB untested as packages |
 | Integration tests | `tests/integration/` | ✅ working |
+
+## Supported operating systems
+
+Pillar ships its **own CPython 3.12** (`deploy/install.sh` downloads a
+relocatable build into `/opt/pillar/python`). The OS Python is not used, because
+the target distros ship 3.9–3.12 and Debian/Ubuntu mark theirs
+`EXTERNALLY-MANAGED`. This is why the same installer works everywhere.
+
+| OS | Version | Python shipped by OS | Installer | Tested |
+|---|---|---|---|---|
+| AlmaLinux | 8, 9, 10 | 3.9 / 3.9 / 3.12 | ✅ bundled Python | ✅ containers; **10.3 + cPanel 11.138 real host** |
+| Rocky Linux | 8, 9 | 3.9 | ✅ bundled Python | ⚠️ not run (RHEL-compatible; expected identical to AlmaLinux) |
+| CloudLinux | 8, 9 | 3.9 | ✅ bundled Python | ⚠️ **not tested on a real host** (no public images) |
+| Debian | 12, 13 | 3.11 / 3.13 | ✅ bundled Python | ✅ container + real host (12) |
+| Ubuntu | 22.04, 24.04 | 3.10 / 3.12 | ✅ bundled Python | ✅ containers |
+
+Architectures: `x86_64` and `aarch64`.
+
+### cPanel notes
+
+- The agent installs without cPanel; the **WAF components need EasyApache 4**.
+- `install.sh` prints the exact per-PHP-version build commands for
+  `pillar_waf.so`; it does not build it for you.
+- The privileged helper requires `AF_UNIX` + `SO_PEERCRED` (any Linux kernel).
 
 ## Install (dev)
 
@@ -185,7 +240,8 @@ sh install.sh               # install
 ```
 
 Installs a `pillar` system user, a venv at `/opt/pillar/venv`, systemd units
-(`pillar-intel.timer`, `pillar-api.service`, `pillar-watch.service`), logrotate
+(`pillar-intel.timer`, `pillar-api.service`, `pillar-watch.service`,
+`pillar-remediate.service`), logrotate
 and tmpfiles configs. Idempotent — re-running never clobbers
 `/etc/pillar/pillar.env`.
 
@@ -225,7 +281,7 @@ and discarded, never written to disk or unpacked.
 .venv\Scripts\python.exe -m ruff check .
 .venv\Scripts\python.exe -m mypy pillar
 
-# WAF PHP sensor (32 cases, PHP 8.1-8.4)
+# WAF PHP sensor (37 cases, PHP 8.1-8.4)
 docker run --rm -v %CD%/waf/php-sensor:/src -w /src php:8.3-cli php test-sensor.php
 
 # WAF C extension (11 phpt cases, PHP 8.1-8.4)

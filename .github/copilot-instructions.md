@@ -21,13 +21,16 @@ short version that applies to every task.
 
 ```powershell
 # Python gate — must be green before any task is considered done
-.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m pytest -o addopts=
 .\.venv\Scripts\python.exe -m ruff check .
 .\.venv\Scripts\python.exe -m mypy pillar
 ```
 
+`addopts = "-q"` is set in `pyproject.toml`, so a bare `pytest -q` becomes
+`-qq` and hides the summary line. Pass `-o addopts=` or `-v`.
+
 ```powershell
-# PHP sensor (32 cases, must pass on 8.1/8.2/8.3/8.4)
+# PHP sensor (37 cases, must pass on 8.1/8.2/8.3/8.4)
 docker run --rm -v D:\project\Pillar\waf\php-sensor:/src -w /src php:8.3-cli php test-sensor.php
 
 # C extension (11 phpt cases)

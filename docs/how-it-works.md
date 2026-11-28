@@ -553,20 +553,44 @@ server.
 /var/log/pillar/           logs
 ```
 
-Three systemd units:
+Four systemd units, split across two trust domains:
 
-| Unit | What it runs |
-|---|---|
-| `pillar-intel.timer` → `pillar-intel.service` | `pillar intel sync` every 15 min |
-| `pillar-api.service` | `uvicorn pillar.api.app:app` on loopback |
-| `pillar-watch.service` | `pillar watch` (roots from `PILLAR_WATCH_PATHS` + the watch registry) |
+| Unit | Runs as | What it runs |
+|---|---|---|
+| `pillar-intel.timer` → `pillar-intel.service` | `pillar` | `pillar intel sync` every 15 min |
+| `pillar-api.service` | `pillar` | `uvicorn pillar.api.app:app` on loopback |
+| `pillar-watch.service` | `pillar` | `pillar watch` (roots from `PILLAR_WATCH_PATHS` + the watch registry) |
+| `pillar-remediate.service` | **root** | `pillar remediate-serve` — the privileged helper |
 
-All run as the `pillar` user with hardening: `ProtectSystem=strict`,
-`NoNewPrivileges`, `PrivateTmp`, `SystemCallFilter=@system-service`,
-`ReadOnlyPaths=/home`, `MemoryMax=1G`, `CPUQuota=50%`.
+The first three run as the unprivileged `pillar` user with
+`ProtectSystem=strict`, `NoNewPrivileges`, `PrivateTmp`,
+`SystemCallFilter=@system-service`, `ReadOnlyPaths=/home`, `MemoryMax=1G`,
+`CPUQuota=50%`. They can **read** customer web roots; they cannot write them.
+
+Why that split exists: a cPanel account's web root is `/home/<user>/public_html`,
+owned by that account, so a random system user can neither read nor write it.
+Quarantine, clean and restore all need write access there, but running the whole
+agent as root would put a network-facing REST API and a YARA/ML engine in the
+root trust domain. So the write capability is isolated in
+`pillar-remediate.service`:
+
+- runs as root, but with **no network** (`RestrictAddressFamilies=AF_UNIX`);
+- accepts exactly four operations — `ping`, `quarantine`, `clean`, `restore` —
+  over `/var/lib/pillar/remediate.sock`; there is no "exec" or "run" operation;
+- validates every path against an allowlist (`/home`, `/var/www`, `/srv/www`)
+  **after** resolving symlinks, and refuses `..`, relative paths and symlink
+  escapes;
+- the socket is `root:pillar` mode `0660` and the helper checks `SO_PEERCRED`,
+  refusing any uid/gid but the service account's.
+
+The watcher and API hold a `PrivilegedClient` instead of a local vault/cleaner,
+so their remediation calls are forwarded to the helper. If the helper is
+unreachable they log it and fall back, which only works for an operator running
+the command as root by hand.
 
 Packaging: RPM spec and Debian packaging in `deploy/`, plus an idempotent
-`install.sh` with `--dry-run`.
+`install.sh` with `--dry-run`. A unit that fails to start does not abort the
+install; the installer reports it and continues.
 
 ---
 

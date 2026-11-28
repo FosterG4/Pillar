@@ -8,6 +8,7 @@ case "$1" in
             systemctl disable --now pillar.target >/dev/null 2>&1 || true
             systemctl disable --now pillar-intel.timer >/dev/null 2>&1 || true
             systemctl disable --now pillar-watch.service >/dev/null 2>&1 || true
+            systemctl disable --now pillar-remediate.service >/dev/null 2>&1 || true
             systemctl disable --now pillar-api.service >/dev/null 2>&1 || true
         fi
         ;;

@@ -17,7 +17,8 @@ Description: Antimalware and WAF platform for cPanel hosting servers
  WAF.
  .
  This package installs the agent, its systemd units (intel sync timer, local
- REST API, real-time file watcher), logrotate and tmpfiles configuration.
+ REST API, real-time file watcher, privileged remediation helper), logrotate
+ and tmpfiles configuration.
  .
  The WAF PHP sensor is a separate PHP extension built against EasyApache 4;
  see waf/ext/README.md.

@@ -360,22 +360,38 @@ What it does, in order:
 9. Installs `/etc/logrotate.d/pillar` and `/usr/lib/tmpfiles.d/pillar.conf`,
    then runs `systemd-tmpfiles --create`.
 10. `systemctl daemon-reload`, `enable --now pillar-intel.timer`,
-    `enable --now pillar-watch.service`, `enable --now pillar-api.service`,
-    `enable pillar.target`.
+    `enable --now pillar-remediate.service` (before the others — it creates the
+    socket they delegate to), `enable --now pillar-watch.service`, and
+    `enable --now pillar-api.service` **only when `PILLAR_API_TOKEN` is set**
+    (the API fails closed without a token; the installer warns and leaves it
+    disabled rather than exiting non-zero), then `enable pillar.target`.
+
+    A unit that fails to start is reported and the install continues: the venv,
+    config and units are already in place, so a broken service must not make
+    `install.sh` exit 1 after a successful installation.
 
 ### The units
 
 | Unit | `ExecStart` | Notes |
 |---|---|---|
-| `pillar.target` | — | `Wants=pillar-intel.timer pillar-api.service pillar-watch.service` |
+| `pillar.target` | — | `Wants=pillar-intel.timer pillar-api.service pillar-watch.service pillar-remediate.service` |
 | `pillar-intel.service` | `/opt/pillar/venv/bin/pillar intel sync` | `Type=oneshot`, `TimeoutStartSec=1800` |
 | `pillar-intel.timer` | — | `OnBootSec=5min`, `OnUnitActiveSec=15min`, `RandomizedDelaySec=60`, `Persistent=true` |
-| `pillar-api.service` | `/opt/pillar/venv/bin/uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410` | Loopback only. `Restart=on-failure`, `RestartSec=5` |
+| `pillar-api.service` | `/opt/pillar/venv/bin/uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410` | Loopback only. `Restart=on-failure`, `RestartSec=5`. Refuses to serve without a token |
 | `pillar-watch.service` | `/opt/pillar/venv/bin/pillar watch` | Roots from `PILLAR_WATCH_PATHS` + the watch registry. `Restart=on-failure`, `RestartSec=10`, `ReadOnlyPaths=/home` |
+| `pillar-remediate.service` | `/opt/pillar/venv/bin/pillar remediate-serve` | **Runs as root** — the only process that writes under `/home`. `RestrictAddressFamilies=AF_UNIX` (no network), `ProtectHome=no`, `ReadWritePaths=/home …`. Reads its allowlist from `/var/lib/pillar/remediate.sock` clients |
 
-All three services run as `pillar:pillar` with the hardening set documented in
-[`deploy/README.md`](../deploy/README.md#hardening) and analysed in
-[security-model.md](security-model.md#38-systemd-hardening).
+The watcher, API and intel units run as `pillar:pillar` with the hardening set
+documented in [`deploy/README.md`](../deploy/README.md#hardening) and analysed
+in [security-model.md](security-model.md#38-systemd-hardening). They are
+**read-only** on `/home`.
+
+`pillar-remediate.service` is the exception and exists because they cannot
+write there: cPanel web roots belong to each account, so a random system user
+can read at best and never write. Rather than run the network-facing API as
+root, the write capability is isolated in one socket-only helper that accepts
+four structured operations (`ping`, `quarantine`, `clean`, `restore`) and
+path-checks every request against `/home`, `/var/www` and `/srv/www`.
 
 ### Verify
 

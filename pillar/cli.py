@@ -48,6 +48,59 @@ def _ctx():
     return settings, cache, db, vault
 
 
+@app.command("remediate-serve")
+def remediate_serve(
+    socket_path: Path | None = typer.Option(  # noqa: B008
+        None, "--socket", help="Unix socket to listen on (default <state_dir>/remediate.sock)"
+    ),
+    allow_root: list[str] = typer.Option(  # noqa: B008
+        [], "--allow-root", help="Repeatable; roots remediation may write inside"
+    ),
+) -> None:
+    """Run the privileged remediation helper (systemd: pillar-remediate.service).
+
+    This is the only Pillar process that writes under /home. It runs as root
+    with no network access, accepts four structured operations over a unix
+    socket, and validates every path against an allowlist. The unprivileged
+    watcher and API talk to it instead of touching customer files themselves.
+    """
+    from pillar.remediation.privileged import (
+        AllowedRoots,
+        UnsupportedPlatformError,
+        default_service_ids,
+        serve,
+    )
+
+    settings = load_settings()
+    setup_logging(settings)
+    settings.ensure_dirs()
+    db = FindingsDB(settings.resolved_db_path)
+    roots = list(allow_root) or None
+    vault = QuarantineVault(settings.resolved_quarantine_dir, db, allowed_roots=roots)
+    cleaner = InjectionCleaner(backup_dir=settings.resolved_backup_dir)
+    allowed = AllowedRoots.from_config(roots)
+    target = socket_path or (settings.state_dir / "remediate.sock")
+    # The socket is chowned to the service group and the peer check only admits
+    # that uid/gid; without this the unprivileged client gets EACCES and every
+    # remediation silently falls back to "cleaner not configured".
+    svc_uid, svc_gid = default_service_ids()
+    if svc_gid is None:
+        typer.secho(
+            "warning: the 'pillar' group does not exist; the socket cannot be shared "
+            "with the unprivileged services",
+            fg=typer.colors.YELLOW,
+        )
+    typer.echo(
+        f"pillar remediation helper on {target} (roots: {allowed.describe()}, "
+        f"client uid={svc_uid} gid={svc_gid})"
+    )
+    try:
+        serve(target, vault, cleaner, allowed, allowed_uid=svc_uid, allowed_gid=svc_gid)
+    except UnsupportedPlatformError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1) from exc
+
+
 def _build_executor(
     settings: Settings,
     vault: QuarantineVault,
@@ -64,7 +117,38 @@ def _build_executor(
     looks successful. The scanner is passed as well so a clean is verified by
     the full hash/YARA/heuristic stack rather than by the injection detector
     alone.
+
+    Privilege model: when ``pillar-remediate.service`` is running
+    (``<state_dir>/remediate.sock`` exists) the vault and cleaner are replaced
+    by a client that forwards to it. That is what lets this process — running
+    as the unprivileged ``pillar`` user with ``/home`` read-only — still
+    quarantine and clean, because the helper is the process that actually
+    holds the write access. Without the helper the local objects are used,
+    which works only for an operator running as root by hand.
     """
+    from pillar.remediation.privileged import PrivilegedClient
+
+    socket_path = settings.state_dir / "remediate.sock"
+    if socket_path.exists():
+        client = PrivilegedClient(socket_path)
+        try:
+            client.ping()
+        except Exception:  # noqa: BLE001 - fall back to the in-process objects
+            log.warning(
+                "remediation helper socket exists but is not answering; "
+                "using the in-process vault (needs write access to the web roots)"
+            )
+        else:
+            log.debug("delegating remediation to the privileged helper at %s", socket_path)
+            return RemediationExecutor(
+                vault=client,  # type: ignore[arg-type]
+                cleaner=client,  # type: ignore[arg-type]
+                wordpress=WordPressRemediator(dry_run=dry_run),
+                process=ProcessRemediator(dry_run=dry_run),
+                scanner=scanner,
+                dry_run=dry_run,
+            )
+
     return RemediationExecutor(
         vault=vault,
         cleaner=InjectionCleaner(backup_dir=settings.resolved_backup_dir),

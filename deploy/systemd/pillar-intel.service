@@ -21,6 +21,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
+# Needs no home access at all: intel sync writes feeds and YARA rules under
+# /var/lib/pillar only, so /home stays read-only (and unused) here too.
 ProtectHome=read-only
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

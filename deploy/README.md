@@ -17,6 +17,7 @@ deploy/
 │   ├── pillar-intel.service    oneshot: `pillar intel sync`
 │   ├── pillar-intel.timer      cadence for the above (15 min)
 │   ├── pillar-api.service      uvicorn on 127.0.0.1:8410
+│   ├── pillar-remediate.service  privileged helper: the only writer under /home
 │   └── pillar-watch.service    real-time file watcher (`pillar watch`)
 ├── tmpfiles/pillar.conf        /var/lib/pillar, /var/log/pillar, /etc/pillar
 ├── logrotate/pillar            /var/log/pillar/*.log
@@ -56,6 +57,8 @@ The installer:
    `0600 root:pillar` — **only if the file is absent**.
 6. Installs the systemd units, logrotate and tmpfiles configs, then
    `systemctl daemon-reload` and `systemctl enable --now pillar.target`.
+   `pillar-remediate.service` is enabled **before** `pillar-watch.service` so
+   the helper socket exists before anything tries to delegate to it.
 
 ### Idempotency
 
@@ -80,13 +83,16 @@ deleted by an upgrade.
 |---|---|---|
 | `pillar-intel.service` | `/opt/pillar/venv/bin/pillar intel sync` | `Type=oneshot`. `pillar.intel.scheduler` has no `__main__`, so `python -m pillar.intel.scheduler` is not a valid entry point. `pillar intel sync` runs one pass of `IntelScheduler.sync_once()`, which already honours each feed's own minimum interval. |
 | `pillar-intel.timer` | — | `OnBootSec=5min`, `OnUnitActiveSec=15min`, `Persistent=true`. |
-| `pillar-api.service` | `/opt/pillar/venv/bin/uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410` | Loopback only: the cPanel/WHM plugins call it locally. Never bind `0.0.0.0`. |
-| `pillar-watch.service` | `/opt/pillar/venv/bin/pillar watch --path /home` | Real-time scanning. `pillar watch` marshals watcher callbacks through a queue onto the main thread, because the SQLite handles behind `IntelCache`/`FindingsDB` are thread-bound. |
+| `pillar-api.service` | `/opt/pillar/venv/bin/uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410` | Loopback only: the cPanel/WHM plugins call it locally. Never bind `0.0.0.0`. Remediation is delegated to `pillar-remediate.service`. |
+| `pillar-remediate.service` | `/opt/pillar/venv/bin/pillar remediate-serve` | The privileged helper: `User=root`, no network (`RestrictAddressFamilies=AF_UNIX`), and the **only** process that writes under `/home`. It accepts four structured operations (ping / quarantine / clean / restore) on `<state_dir>/remediate.sock` and path-checks every request against the remediation roots. |
+| `pillar-watch.service` | `/opt/pillar/venv/bin/pillar watch` | Real-time scanning, **read-only** on `/home`. It detects and reports; it hands every remediation to `pillar-remediate.service` over `<state_dir>/remediate.sock`. `pillar watch` marshals watcher callbacks through a queue onto the main thread, because the SQLite handles behind `IntelCache`/`FindingsDB` are thread-bound. |
 
 ### The watcher entry point
 
 `pillar watch` drives `Watcher` → `Scanner` → `PolicyEngine`/`RemediationExecutor`
-and handles `SIGTERM` for a clean systemd shutdown.
+and handles `SIGTERM` for a clean systemd shutdown. It runs unprivileged, so the
+executor's vault and cleaner are a client for `pillar-remediate.service`: no
+step of it writes to `/home` itself.
 
 ```bash
 pillar watch --path /home --path /var/www --debounce 2.0 --mode detect-only
@@ -128,7 +134,8 @@ and put it in `/etc/pillar/pillar.env`.
 
 ## Hardening
 
-All three services run as `pillar:pillar` with:
+The three unprivileged services (`pillar-intel`, `pillar-api`, `pillar-watch`)
+run as `pillar:pillar` with:
 
 ```
 NoNewPrivileges=yes        PrivateTmp=yes          PrivateDevices=yes
@@ -144,6 +151,38 @@ MemoryMax=1G               CPUQuota=50%
 
 `pillar-watch.service` additionally sets `ReadOnlyPaths=/home` so the watcher
 can read hosted sites without being able to write to them.
+
+### The privilege split
+
+cPanel web roots are `/home/<user>/public_html`, owned by that user with mode
+`0711` at best, so the unprivileged `pillar` user can neither read nor write
+them. Running the whole agent as root would put a network-facing REST API and a
+YARA/ML engine in the root trust domain, so the model is split in two:
+
+- **read-only (detect):** `pillar-watch`, `pillar-api` and `pillar-intel` run as
+  `pillar` with `ProtectHome=read-only`. They find things and never write under
+  `/home`.
+- **privileged (act):** `pillar-remediate.service` runs as `root` with no
+  network, and is the only writer. It listens on
+  `<state_dir>/remediate.sock` (mode `0660`, owned `root:pillar`, in the `0750`
+  state directory) and accepts only four structured operations, each
+  path-checked against the remediation roots.
+
+The watcher and API therefore delegate every write: quarantine, clean and
+restore are requests to the helper, not local filesystem calls. A compromise of
+the parser, the API token or the ML model does not by itself become root — the
+attacker would also have to get through the helper's own validation.
+
+`pillar-remediate.service` keeps the same hardening as the unprivileged units
+(`NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`,
+`MemoryDenyWriteExecute`, `SystemCallFilter=@system-service`,
+`RemoveIPC`, …) with three deliberate differences: `User=root`,
+`ProtectHome=no`, and `RestrictAddressFamilies=AF_UNIX`. The last one means the
+root process can reach no host on the network, and no host on the network can
+reach it.
+
+`/var/lib/pillar` stays owned by `pillar:pillar`; the helper needs no ownership
+change because root ignores the ownership of the directories it writes.
 
 ## Configuration
 
@@ -194,8 +233,10 @@ file is needed** — debhelper 13 reads the compat level from the
 `0.1.0` with no Debian revision in the upstream tarball name.
 
 `debian/pillar.service` is a **copy** of `deploy/systemd/pillar-watch.service`
-so `dh_installsystemd` picks it up under the package name; the other units are
-listed in `debian/pillar.install`. Keep both in sync.
+(`ExecStart=/opt/pillar/venv/bin/pillar watch`, read-only `/home`) so
+`dh_installsystemd` picks it up under the package name; the other units —
+including `pillar-remediate.service` — are listed in `debian/pillar.install`.
+Keep both in sync.
 
 ## Logs
 

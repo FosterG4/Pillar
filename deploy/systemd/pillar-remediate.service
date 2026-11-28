@@ -1,0 +1,73 @@
+[Unit]
+Description=Pillar privileged remediation helper (writes under /home)
+Documentation=https://github.com/FosterG4/Pillar
+# The watcher and API hand it work; it must be up before they start acting.
+Before=pillar-watch.service pillar-api.service
+PartOf=pillar.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Root on purpose: this is the only component that writes under /home, and it
+# is the only one that can. It has no network access (see below) and accepts
+# four structured operations over a unix socket, each path-checked against the
+# remediation roots. Everything else stays unprivileged.
+User=root
+Group=root
+EnvironmentFile=-/etc/pillar/pillar.env
+WorkingDirectory=/var/lib/pillar
+ExecStart=/opt/pillar/venv/bin/pillar remediate-serve
+# `Type=simple` marks the unit started as soon as exec() succeeds, but the
+# helper still has to import the scanner/ML stack before it binds the socket.
+# Without this gate the watcher (started next) can find no socket, fall back to
+# "no cleaner configured", and the unit reports active while being useless.
+# ExecStartPost blocks until the socket is actually accepting.
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 150); do [ -S /var/lib/pillar/remediate.sock ] && exit 0; sleep 0.2; done; echo "remediation socket never appeared" >&2; exit 1'
+# Give the readiness gate room (150 * 0.2s = 30s) on a loaded cPanel box.
+TimeoutStartSec=90
+Restart=on-failure
+RestartSec=5
+
+# The socket lives at /var/lib/pillar/remediate.sock (see install.sh), not in
+# /run, so it survives a reboot of the unit without the watcher losing track.
+
+# --- Hardening (deliberately still strict despite running as root) ---
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+# NOT ProtectHome=read-only: this unit exists to write there.
+ProtectHome=no
+# The leading '-' makes each path optional. Without it, a missing path aborts
+# the unit with status 226/NAMESPACE before ExecStart runs: most hosts have no
+# /srv/www, and an unreachable helper means nothing can ever be remediated.
+# Only the paths that exist are made writable; the helper's own path allowlist
+# still gates every operation, so a missing directory cannot widen its reach.
+# /var/lib/pillar is created by install.sh and always exists.
+ReadWritePaths=-/home
+ReadWritePaths=-/var/www
+ReadWritePaths=-/srv/www
+ReadWritePaths=/var/lib/pillar
+ReadWritePaths=-/var/log/pillar
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+# No network: a root process that never opens a socket to the outside cannot be
+# reached by one. AF_UNIX is required for the helper's own listener.
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=512M
+CPUQuota=25%
+
+[Install]
+WantedBy=pillar.target

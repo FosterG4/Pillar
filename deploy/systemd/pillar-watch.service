@@ -12,9 +12,12 @@ User=pillar
 Group=pillar
 EnvironmentFile=-/etc/pillar/pillar.env
 WorkingDirectory=/var/lib/pillar
-# `pillar watch` drives Watcher + Scanner + PolicyEngine. It marshals watcher
-# callbacks through a queue onto the main thread because the SQLite handles are
-# thread-bound.
+# READ-ONLY on /home. `pillar watch` drives Watcher + Scanner: it detects and
+# reports, it never remediates in-process. Every write is handed to
+# pillar-remediate.service over <state_dir>/remediate.sock, because the
+# unprivileged `pillar` user cannot write under /home on cPanel.
+# It marshals watcher callbacks through a queue onto the main thread because the
+# SQLite handles are thread-bound.
 # Roots come from PILLAR_WATCH_PATHS (default /home) plus the watch registry
 # that the cPanel hooks maintain at <state_dir>/watch/accounts.json.
 ExecStart=/opt/pillar/venv/bin/pillar watch
@@ -38,7 +41,8 @@ RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RemoveIPC=yes
-# The watcher must read the hosted sites, which live under /home on cPanel.
+# The watcher must read the hosted sites (they live under /home on cPanel) but
+# must never write to them; remediation goes through pillar-remediate.service.
 ReadOnlyPaths=/home
 ReadWritePaths=/var/lib/pillar /var/log/pillar
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
