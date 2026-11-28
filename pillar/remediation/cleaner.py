@@ -30,7 +30,9 @@ import contextlib
 import hashlib
 import os
 import re
+import shutil
 import stat
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +118,65 @@ def _merge_spans(spans: list[tuple[int, int, str]]) -> list[tuple[int, int, str]
     return merged
 
 
+def _php_binary() -> str | None:
+    """A PHP CLI for syntax checking, or ``None`` when there is none.
+
+    Checked once; an operator can override with ``PILLAR_PHP_BINARY`` (cPanel's
+    EasyApache builds are not on ``PATH`` but ``php`` usually is).
+    """
+    global _PHP_BINARY_CACHE
+    if _PHP_BINARY_CACHE is not _UNSET:
+        return _PHP_BINARY_CACHE  # type: ignore[return-value]
+    candidate = os.environ.get("PILLAR_PHP_BINARY") or shutil.which("php")
+    _PHP_BINARY_CACHE = candidate
+    return candidate
+
+
+_UNSET = object()
+_PHP_BINARY_CACHE: object = _UNSET
+
+#: Suffixes PHP will parse. A cleaned file with another suffix cannot be
+#: syntax-checked and is written without the lint gate.
+_PHP_SUFFIXES = frozenset(
+    {".php", ".php3", ".php4", ".php5", ".php7", ".php8", ".phtml", ".pht", ".inc"}
+)
+
+
+def _php_lint_failure(path: Path, content: bytes) -> str | None:
+    """Return a lint error when *content* would not parse as PHP, else ``None``.
+
+    Args:
+        path: Destination path; only its suffix is used.
+        content: The bytes that would be written.
+
+    Returns:
+        A short error string when PHP rejects the content, otherwise ``None``.
+        Also ``None`` when no PHP binary is available: the check is best-effort
+        and must never block a clean on a host without PHP.
+    """
+    if path.suffix.lower() not in _PHP_SUFFIXES:
+        return None
+    php = _php_binary()
+    if php is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [php, "-l", "-d", "display_errors=stdout"],
+            input=content,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - env dependent
+        log.debug("clean: php -l unavailable (%s); skipping the syntax gate", exc)
+        return None
+    if proc.returncode == 0:
+        return None
+    message = (proc.stdout or proc.stderr or b"").decode("utf-8", "replace").strip()
+    # php -l's output includes a path; keep only the diagnostic.
+    first = message.splitlines()[-1] if message else "php -l rejected the content"
+    return first[:200]
+
+
 def detect_injections(content: str) -> list[Injection]:
     """Locate high-severity heuristic matches in *content*.
 
@@ -157,6 +218,14 @@ class InjectionCleaner:
         modification, the cleaned bytes are verified to contain no NUL bytes
         and are written back atomically.  An empty *injections* list is a
         successful no-op that touches neither the file nor the backup dir.
+
+        For PHP files the result is additionally syntax-checked with
+        ``php -l`` when a PHP binary is available. A heuristic match spans only
+        the *signal* (``eval($_POST``), so excising it can leave a syntactically
+        broken file; writing that back would take a working site down, which is
+        worse than leaving the malware in place for an operator to handle. On a
+        lint failure the original is restored and the clean reports failure, so
+        the caller falls back to quarantine.
         """
         try:
             raw = path.read_bytes()
@@ -175,6 +244,22 @@ class InjectionCleaner:
             log.warning("clean: refusing %s: result contains NUL bytes", path)
             return CleanResult(
                 path, 0, None, False, "cleaned content contains NUL bytes; refusing to write"
+            )
+        # Refuse to write a PHP file this excision made unparseable. Checked
+        # before touching the file so a failed clean is a no-op, not a restore.
+        lint_error = _php_lint_failure(path, cleaned)
+        if lint_error is not None:
+            log.warning(
+                "clean: refusing %s: cleaned content is not valid PHP (%s)", path, lint_error
+            )
+            return CleanResult(
+                path,
+                0,
+                None,
+                False,
+                f"cleaned content is not valid PHP ({lint_error}); leaving the file intact "
+                "so it can be quarantined instead",
+                hashlib.sha256(raw).hexdigest(),
             )
         sha256 = hashlib.sha256(raw).hexdigest()
         backup_path: Path | None = None

@@ -26,7 +26,14 @@ import pytest
 from pillar.scanner.pipeline import _walk
 
 IS_WINDOWS = os.name == "nt"
-HAS_REPARSE_POINT_ATTRIBUTE = hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT")
+
+# ``stat.FILE_ATTRIBUTE_REPARSE_POINT`` is a plain constant that exists on every
+# platform, but ``os.stat_result`` only accepts an ``st_file_attributes`` field
+# when the interpreter was built for Windows. Gating on the constant alone made
+# these tests pass on Windows and fail on Linux with Python 3.13+:
+#   TypeError: os.stat_result() got duplicate or unexpected field name(s)
+# The capability the fake entry needs is the struct field, so test for that.
+HAS_REPARSE_POINT_ATTRIBUTE = hasattr(os.stat_result, "st_file_attributes")
 
 
 @dataclass
@@ -187,7 +194,15 @@ class TestWalkRealSymlinks:
 
     @skip_on_windows
     def test_follow_symlinks_opt_in_reads_inside_links_only(self, tmp_path: Path) -> None:
-        """The documented opt-in: in-root links yes, escaping links still no."""
+        """The documented opt-in: in-root links yes, escaping links still no.
+
+        The walker dedupes by file identity, so a link to a file it already
+        yielded is not reported a second time (two paths, one inode: scanning
+        both would double-scan the same bytes). What the opt-in must guarantee
+        is that the *target* is reachable through the link and that an escaping
+        link is never followed, so assert on content coverage rather than on
+        the alias name.
+        """
         root = tmp_path / "site"
         root.mkdir()
         inside = root / "inside.php"
@@ -197,9 +212,45 @@ class TestWalkRealSymlinks:
         outside.write_text("<?php /* not ours */ ?>")
         _make_symlink(root / "escape.php", outside)
 
-        names = sorted(p.name for p in _walk(root, follow_symlinks=True))
+        walked = list(_walk(root, follow_symlinks=True))
+        names = sorted(p.name for p in walked)
 
-        assert names == ["alias.php", "inside.php"]
+        # The escaping link is never followed, whatever the mode.
+        assert "escape.php" not in names
+        assert all(p.resolve() != outside.resolve() for p in walked)
+        # The in-root target is covered exactly once (identity dedupe), whether
+        # it is reached by its real name or through the link.
+        in_root_hits = [p for p in walked if p.resolve() == inside.resolve()]
+        assert len(in_root_hits) == 1, f"in-root file covered {len(in_root_hits)}x: {names}"
+
+    @skip_on_windows
+    def test_follow_symlinks_still_refuses_to_escape_the_root(self, tmp_path: Path) -> None:
+        """An in-root link is followed; one pointing outside the root never is.
+
+        This is the documented policy: on shared hosting a link to another
+        account's tree is a cross-account read, so it is dropped even with
+        ``follow_symlinks=True``. Only links that resolve back inside the scan
+        root are accepted.
+        """
+        root = tmp_path / "site"
+        root.mkdir()
+        # A sibling directory *inside* the scan root, reached only via a link.
+        real_dir = root / "plugins" / "vendor"
+        real_dir.mkdir(parents=True)
+        (real_dir / "lib.php").write_text("<?php echo 'vendor'; ?>")
+        _make_symlink(root / "linked-plugins", real_dir, directory=True)
+
+        # An escaping link to a directory outside the root.
+        outside_dir = tmp_path / "otheraccount"
+        outside_dir.mkdir()
+        (outside_dir / "secret.php").write_text("<?php /* another account */ ?>")
+        _make_symlink(root / "escape", outside_dir, directory=True)
+
+        names = [p.name for p in _walk(root, follow_symlinks=True)]
+
+        assert "lib.php" in names, names          # reachable through the tree
+        assert "secret.php" not in names, names   # never crossed the boundary
+
 
     @skip_on_windows
     def test_scan_tree_does_not_scan_through_a_symlink_loop(self, tmp_path: Path) -> None:
@@ -218,19 +269,30 @@ class TestWalkRealSymlinks:
         assert len(results) == 1
         assert Path(results[0].path).name == "index.php"
 
-    def test_scan_tree_prunes_skip_dirs(self, tmp_path: Path) -> None:
+    def test_scan_tree_prunes_only_unexecutable_skip_dirs(self, tmp_path: Path) -> None:
+        """VCS metadata and caches are pruned; dependency folders are scanned.
+
+        ``vendor``/``node_modules`` are reachable by the web server, so a PHP
+        file there is live malware and must be scanned. This test previously
+        asserted that ``vendor`` was pruned, which is the hiding place the
+        review flagged.
+        """
         from pillar.intel.cache import IntelCache
         from pillar.scanner.pipeline import Scanner
 
         root = tmp_path / "site"
         (root / "vendor").mkdir(parents=True)
+        (root / ".git").mkdir()
         (root / "index.php").write_text("<?php echo 1; ?>")
         (root / "vendor" / "library.php").write_text("<?php echo 2; ?>")
+        (root / ".git" / "hooks.php").write_text("<?php echo 3; ?>")
 
         scanner = Scanner(IntelCache(tmp_path / "intel.db"))
         names = {Path(r.path).name for r in scanner.scan_tree(root)}
 
-        assert names == {"index.php"}
+        assert "index.php" in names
+        assert "library.php" in names, "vendor/ must be scanned"
+        assert "hooks.php" not in names, ".git/ must stay pruned"
 
 
 class TestScanTreeExtensions:

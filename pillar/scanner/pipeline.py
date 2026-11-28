@@ -92,7 +92,20 @@ WEB_EXTENSIONS: set[str] = {
 #: at all and ``.user.ini`` the suffix ``.ini``.
 CONFIG_FILENAMES: set[str] = {".htaccess", ".user.ini"}
 
-SKIP_DIRS = {".git", ".svn", "node_modules", "vendor", "__pycache__", ".pillar"}
+#: Directories the tree walk prunes.
+#:
+#: ``vendor`` and ``node_modules`` are deliberately **not** here. Attackers
+#: hide webshells under ``wp-content/plugins/*/vendor`` and
+#: ``node_modules/<pkg>/`` precisely because scanners skip dependency folders,
+#: and a PHP file inside such a folder is still executed by the web server: the
+#: location does not make it inert. Pruning them made every such payload
+#: invisible to the scanner (found while re-testing the walker).
+#:
+#: Only directories that no web request can execute are pruned: VCS metadata,
+#: bytecode caches, and Pillar's own state directory. Cost control for large
+#: dependency trees belongs to size limits and the allowlist, not to a blanket
+#: skip that hands attackers a hiding place.
+SKIP_DIRS = {".git", ".svn", "__pycache__", ".pillar"}
 
 #: Distinct high-severity heuristic rules required before heuristics alone may
 #: yield :attr:`Verdict.MALICIOUS`.

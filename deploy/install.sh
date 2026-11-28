@@ -350,6 +350,51 @@ run chmod 0600 "$ENV_FILE"
 # ---------------------------------------------------------------------------
 # systemd units
 # ---------------------------------------------------------------------------
+# API bearer token
+# ---------------------------------------------------------------------------
+# The API fails closed without a token, and so does every consumer: the WHM
+# plugin, the cPanel user plugin, the PHP sensor's ML call. A fresh install that
+# leaves PILLAR_API_TOKEN empty therefore produces a WHM page that only says
+# "agent unreachable". Generate one here, before the API-enable decision, so the
+# end state is a working install out of the box. An existing token is kept.
+say "configuring the API token"
+if [ ! -f "$ENV_FILE" ]; then
+    if [ -f "$SCRIPT_DIR/config/pillar.env.example" ]; then
+        run install -m 0600 -o root -g "$SVC_GROUP" "$SCRIPT_DIR/config/pillar.env.example" "$ENV_FILE" \
+            || run install -m 0600 "$SCRIPT_DIR/config/pillar.env.example" "$ENV_FILE"
+    else
+        run install -m 0600 /dev/null "$ENV_FILE"
+    fi
+fi
+if [ "$DRY_RUN" -eq 1 ]; then
+    printf '  [dry-run] ensure PILLAR_API_TOKEN is set in %s\n' "$ENV_FILE"
+    API_TOKEN_SET=1
+elif [ -f "$ENV_FILE" ]; then
+    current=$(sed -n 's/^PILLAR_API_TOKEN=\(.*\)$/\1/p' "$ENV_FILE" | head -1)
+    if [ -n "$current" ]; then
+        API_TOKEN_SET=1
+        ok "keeping the existing PILLAR_API_TOKEN"
+    else
+        # 32 bytes of urandom, base64, stripped to a URL-safe-ish alphabet.
+        new_token=$(head -c 48 /dev/urandom | base64 | tr -d '\n=+/' | cut -c1-43)
+        if [ -n "$new_token" ]; then
+            tmp=$(mktemp)
+            sed "s|^PILLAR_API_TOKEN=.*|PILLAR_API_TOKEN=$new_token|" "$ENV_FILE" > "$tmp"
+            cat "$tmp" > "$ENV_FILE"
+            rm -f "$tmp"
+            chmod 0600 "$ENV_FILE"
+            API_TOKEN_SET=1
+            ok "generated a new PILLAR_API_TOKEN"
+        else
+            API_TOKEN_SET=0
+            warn "could not generate a token; the API and plugins will not authenticate"
+        fi
+    fi
+else
+    API_TOKEN_SET=0
+fi
+
+# ---------------------------------------------------------------------------
 SYSTEMD_DIR=/etc/systemd/system
 HAVE_SYSTEMD=0
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -379,10 +424,7 @@ done
 # so enabling the unit unconditionally makes `install.sh` exit non-zero on a
 # perfectly good install. Only start the API once a token is actually set;
 # otherwise leave it disabled and tell the operator how to turn it on.
-API_TOKEN_SET=0
-if [ -r "$ENV_FILE" ] && grep -Eq '^PILLAR_API_TOKEN=.+' "$ENV_FILE" 2>/dev/null; then
-    API_TOKEN_SET=1
-fi
+# (API_TOKEN_SET was decided by the token step above.)
 API_OK=0
 if [ "$DRY_RUN" -eq 0 ] && [ "$API_TOKEN_SET" -eq 1 ] && [ -x "$VENV/bin/python" ] \
    && "$VENV/bin/python" -c 'import pillar.api.app' >/dev/null 2>&1; then
@@ -457,6 +499,33 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# cPanel / WHM integration
+# ---------------------------------------------------------------------------
+# Detection and remediation are useless if nobody can see or act on them. On a
+# cPanel host the operator lives in WHM and the site owner lives in cPanel, so
+# installing the plugins is part of "installed", not an optional extra: without
+# them the agent records findings nobody reads. The integration script is
+# idempotent and reports its own failures without aborting this install.
+CPANEL_OK=0
+if [ -x /usr/local/cpanel/cpanel ]; then
+    if [ -f "$SRC/cpanel/install-integration.sh" ]; then
+        say "integrating with cPanel/WHM"
+        if [ "$DRY_RUN" -eq 1 ]; then
+            run sh "$SRC/cpanel/install-integration.sh" --dry-run
+        elif sh "$SRC/cpanel/install-integration.sh"; then
+            CPANEL_OK=1
+            ok "cPanel/WHM integration complete"
+        else
+            warn "cPanel integration reported failures (re-run: sh $SRC/cpanel/install-integration.sh)"
+        fi
+    else
+        warn "cPanel detected but cpanel/install-integration.sh is missing from the source tree"
+    fi
+else
+    say "cPanel not detected (agent-only install; no WHM plugins installed)"
+fi
+
+# ---------------------------------------------------------------------------
 # next steps
 # ---------------------------------------------------------------------------
 cat <<EOF
@@ -468,8 +537,6 @@ Next steps:
        ${C_BLU}vi $ENV_FILE${C_OFF}
        PILLAR_MALWAREBAZAAR_AUTH_KEY=...   # https://auth.abuse.ch/
        PILLAR_OTX_API_KEY=...              # https://otx.alienvault.com/
-     Generate an API token for the cPanel plugins:
-       python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
 
   2. Run the first intel sync (downloads the YARA rule pack):
        ${C_BLU}systemctl start pillar-intel.service${C_OFF}
@@ -492,3 +559,20 @@ Next steps:
   State:   $STATE_DIR
   Logs:    journalctl -u 'pillar-*'
 EOF
+
+if [ "$CPANEL_OK" -eq 1 ]; then
+    cat <<EOF
+
+$(printf '%s' "$C_GRN")WHM:${C_OFF} Plugins -> ${C_BLU}Pillar Antimalware & WAF${C_OFF}
+      https://<this-hostname>:2087/cgi/addon_pillar/pillar.cgi
+
+  The bearer token is generated for you and shared with the WHM plugin, the
+  cPanel user plugin and the PHP WAF sensor. If the page says "agent
+  unreachable":  systemctl status pillar-api.service
+
+  WAF note: the PHP sensor is wired into every EasyApache 4 PHP version found.
+  The C Zend extension is built where phpize is available; check for build
+  warnings above. Re-run ${C_BLU}sh $SRC/cpanel/install-integration.sh${C_OFF} after
+  installing a new PHP version.
+EOF
+fi

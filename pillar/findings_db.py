@@ -30,7 +30,11 @@ CREATE TABLE IF NOT EXISTS quarantine (
     owner TEXT,
     quarantined_at INTEGER NOT NULL,
     restored_at INTEGER,
-    original_mode INTEGER NOT NULL DEFAULT 420
+    original_mode INTEGER NOT NULL DEFAULT 420,
+    original_uid INTEGER,
+    original_gid INTEGER,
+    original_mtime_ns INTEGER,
+    selinux_context TEXT
 );
 CREATE TABLE IF NOT EXISTS waf_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -49,7 +53,28 @@ class FindingsDB:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path)
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    #: Columns added after the first release. ``CREATE TABLE IF NOT EXISTS``
+    #: does not alter an existing table, so a database created by an earlier
+    #: version would silently keep losing these values on restore.
+    _ADDED_QUARANTINE_COLUMNS = (
+        ("original_uid", "INTEGER"),
+        ("original_gid", "INTEGER"),
+        ("original_mtime_ns", "INTEGER"),
+        ("selinux_context", "TEXT"),
+    )
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was first created."""
+        existing = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(quarantine)").fetchall()
+        }
+        for column, sql_type in self._ADDED_QUARANTINE_COLUMNS:
+            if column in existing:
+                continue
+            self._conn.execute(f"ALTER TABLE quarantine ADD COLUMN {column} {sql_type}")
 
     def close(self) -> None:
         self._conn.close()
@@ -86,44 +111,56 @@ class FindingsDB:
     def save_quarantine_record(self, record: QuarantineRecord) -> None:
         self._conn.execute(
             """
-            INSERT INTO quarantine (id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at, original_mode)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO quarantine (id, original_path, quarantine_path, sha256, verdict,
+                                    reasons, owner, quarantined_at, restored_at, original_mode,
+                                    original_uid, original_gid, original_mtime_ns, selinux_context)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET restored_at = excluded.restored_at
             """,
             (
                 record.id, record.original_path, record.quarantine_path, record.sha256,
                 record.verdict, json.dumps(record.reasons), record.owner,
                 record.quarantined_at, record.restored_at, record.original_mode,
+                record.original_uid, record.original_gid,
+                record.original_mtime_ns, record.selinux_context,
             ),
         )
         self._conn.commit()
 
-    def load_quarantine_record(self, record_id: str) -> QuarantineRecord | None:
-        row = self._conn.execute(
-            "SELECT id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at, original_mode FROM quarantine WHERE id = ?",
-            (record_id,),
-        ).fetchone()
-        if row is None:
-            return None
+    #: Columns read back for a quarantine record, in the order the dataclass wants them.
+    #: Keeping this in one place stops save/load/list drifting apart (a restore
+    #: that silently loses uid/gid leaves a site unreadable by PHP-FPM).
+    _QR_COLUMNS = (
+        "id, original_path, quarantine_path, sha256, verdict, reasons, owner, "
+        "quarantined_at, restored_at, original_mode, "
+        "original_uid, original_gid, original_mtime_ns, selinux_context"
+    )
+
+    @staticmethod
+    def _row_to_quarantine_record(row: tuple) -> QuarantineRecord:
         return QuarantineRecord(
             id=row[0], original_path=row[1], quarantine_path=row[2], sha256=row[3],
             verdict=row[4], reasons=json.loads(row[5]), owner=row[6],
             quarantined_at=row[7], restored_at=row[8], original_mode=row[9],
+            original_uid=row[10], original_gid=row[11],
+            original_mtime_ns=row[12], selinux_context=row[13],
         )
 
+    def load_quarantine_record(self, record_id: str) -> QuarantineRecord | None:
+        row = self._conn.execute(
+            f"SELECT {self._QR_COLUMNS} FROM quarantine WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_quarantine_record(tuple(row))
+
     def list_quarantine_records(self, include_restored: bool = False) -> list[QuarantineRecord]:
-        sql = "SELECT id, original_path, quarantine_path, sha256, verdict, reasons, owner, quarantined_at, restored_at, original_mode FROM quarantine"
+        sql = f"SELECT {self._QR_COLUMNS} FROM quarantine"
         if not include_restored:
             sql += " WHERE restored_at IS NULL"
         rows = self._conn.execute(sql).fetchall()
-        return [
-            QuarantineRecord(
-                id=r[0], original_path=r[1], quarantine_path=r[2], sha256=r[3],
-                verdict=r[4], reasons=json.loads(r[5]), owner=r[6],
-                quarantined_at=r[7], restored_at=r[8], original_mode=r[9],
-            )
-            for r in rows
-        ]
+        return [self._row_to_quarantine_record(tuple(r)) for r in rows]
 
     # --- WAF events ---
 

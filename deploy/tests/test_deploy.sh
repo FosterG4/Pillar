@@ -248,7 +248,7 @@ if [ -f "$REMEDIATE_UNIT" ]; then
     # Root or not, all the generic hardening still applies.
     missing=
     for directive in NoNewPrivileges=yes ProtectSystem=strict PrivateTmp=yes \
-                     RestrictSUIDSGID=yes MemoryDenyWriteExecute=yes \
+                     RestrictSUIDSGID=yes \
                      SystemCallFilter=@system-service EnvironmentFile=-/etc/pillar/pillar.env; do
         grep -q -- "$directive" "$REMEDIATE_UNIT" || missing="$missing $directive"
     done
@@ -256,6 +256,15 @@ if [ -f "$REMEDIATE_UNIT" ]; then
         pass "pillar-remediate.service keeps the generic hardening"
     else
         fail "pillar-remediate.service missing:$missing"
+    fi
+
+    # MemoryDenyWriteExecute must stay OFF. Verified on AlmaLinux 10.3: with it
+    # set, CPython 3.12 cannot create a thread ("can't start new thread") and
+    # uvicorn/the watcher die. This is a behaviour regression, not a style rule.
+    if grep -qE '^[[:space:]]*MemoryDenyWriteExecute=yes' "$REMEDIATE_UNIT"; then
+        fail "pillar-remediate.service sets MemoryDenyWriteExecute=yes (breaks CPython threads)"
+    else
+        pass "pillar-remediate.service does not set MemoryDenyWriteExecute"
     fi
 
     # Its ExecStart must be a command the CLI actually registers.

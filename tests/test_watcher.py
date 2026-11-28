@@ -98,8 +98,27 @@ class TestWatcher:
             ht.write_text("RewriteEngine On")
             assert _wait_until(lambda: collector.received(ht))
 
-    def test_skip_dir_pruned(self, tmp_path: Path, collector: _Collector) -> None:
-        skip = tmp_path / "node_modules"
+    def test_dependency_dirs_are_not_pruned(self, tmp_path: Path, collector: _Collector) -> None:
+        """A PHP file under node_modules/ or vendor/ is live and must be seen.
+
+        Attackers hide webshells in dependency folders because scanners used to
+        skip them. The watcher shares SKIP_DIRS with the walker, so this covers
+        the realtime path too.
+        """
+        for dep in ("node_modules", "vendor"):
+            d = tmp_path / dep
+            d.mkdir()
+            with Watcher([tmp_path], collector.__call__, debounce_seconds=DEBOUNCE):
+                time.sleep(0.1)
+                target = d / "evil.php"
+                target.write_text("<?php echo 1;")
+                assert _wait_until(lambda t=target: collector.received(t)), (
+                    f"{dep}/ was pruned; a webshell there would be invisible"
+                )
+
+    def test_vcs_and_cache_dirs_are_pruned(self, tmp_path: Path, collector: _Collector) -> None:
+        """Directories no web request can execute are still pruned."""
+        skip = tmp_path / ".git"
         skip.mkdir()
         with Watcher([tmp_path], collector.__call__, debounce_seconds=DEBOUNCE):
             time.sleep(0.1)

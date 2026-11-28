@@ -59,11 +59,16 @@ RestrictSUIDSGID=yes
 RestrictRealtime=yes
 RestrictNamespaces=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
 RemoveIPC=yes
 # No network: a root process that never opens a socket to the outside cannot be
 # reached by one. AF_UNIX is required for the helper's own listener.
 RestrictAddressFamilies=AF_UNIX
+# MemoryDenyWriteExecute=yes is deliberately NOT set: it makes CPython 3.12
+# (the bundled interpreter) fail to create threads with
+# "RuntimeError: can't start new thread", which breaks uvicorn and the watcher
+# entirely. Verified by bisecting the sandbox on AlmaLinux 10.3: removing this
+# one directive fixes it, removing SystemCallFilter or RestrictNamespaces does
+# not. Do not reintroduce it without re-testing thread creation under it.
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 MemoryMax=512M

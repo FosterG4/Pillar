@@ -111,6 +111,67 @@ class TestQuarantineRoundTrip:
 
 
 class TestOwnershipMetadata:
+    def test_metadata_survives_a_database_reload(self, tmp_path):
+        """uid/gid/mtime are persisted in the DB, not only in the sidecar.
+
+        Regression: the quarantine table had no columns for these values, so a
+        record loaded back from the database lost them and restore put the file
+        back owned by whoever ran the restore. On cPanel that leaves the site
+        unreadable by PHP-FPM. The in-memory record looked fine, which is why
+        this needs to round-trip through the DB.
+        """
+        vault, db = _vault(tmp_path)
+        original = _make_file(tmp_path / "index.php")
+        stamp_ns = 1_111_222_333_000_000_000
+        os.utime(original, ns=(stamp_ns, stamp_ns))
+        record = vault.quarantine(original, "0" * 64, "malicious", [])
+
+        reloaded = db.load_quarantine_record(record.id)
+        assert reloaded is not None
+        assert reloaded.original_mtime_ns == stamp_ns
+        if os.name != "nt":
+            assert reloaded.original_uid == record.original_uid
+            assert reloaded.original_gid == record.original_gid
+        listed = db.list_quarantine_records()
+        assert listed and listed[0].original_mtime_ns == stamp_ns
+
+    def test_old_database_gains_the_metadata_columns(self, tmp_path):
+        """A database created before the columns existed is migrated in place."""
+        import sqlite3
+
+        from pillar.findings_db import FindingsDB
+
+        legacy = tmp_path / "legacy.db"
+        conn = sqlite3.connect(legacy)
+        conn.executescript(
+            """
+            CREATE TABLE quarantine (
+                id TEXT PRIMARY KEY, original_path TEXT NOT NULL,
+                quarantine_path TEXT NOT NULL, sha256 TEXT NOT NULL,
+                verdict TEXT NOT NULL, reasons TEXT NOT NULL, owner TEXT,
+                quarantined_at INTEGER NOT NULL, restored_at INTEGER,
+                original_mode INTEGER NOT NULL DEFAULT 420
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = FindingsDB(legacy)
+        try:
+            columns = {
+                row[1] for row in db._conn.execute("PRAGMA table_info(quarantine)")
+            }
+        finally:
+            db.close()
+        for required in (
+            "original_uid",
+            "original_gid",
+            "original_mtime_ns",
+            "selinux_context",
+        ):
+            assert required in columns, f"{required} missing after migration"
+
     def test_mode_is_captured_and_restored(self, tmp_path):
         vault, _db = _vault(tmp_path)
         original = _make_file(tmp_path / "index.php")

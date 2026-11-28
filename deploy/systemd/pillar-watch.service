@@ -39,13 +39,18 @@ RestrictSUIDSGID=yes
 RestrictRealtime=yes
 RestrictNamespaces=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
 RemoveIPC=yes
 # The watcher must read the hosted sites (they live under /home on cPanel) but
 # must never write to them; remediation goes through pillar-remediate.service.
 ReadOnlyPaths=/home
 ReadWritePaths=/var/lib/pillar /var/log/pillar
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# MemoryDenyWriteExecute=yes is deliberately NOT set: it makes CPython 3.12
+# (the bundled interpreter) fail to create threads with
+# "RuntimeError: can't start new thread", which breaks uvicorn and the watcher
+# entirely. Verified by bisecting the sandbox on AlmaLinux 10.3: removing this
+# one directive fixes it, removing SystemCallFilter or RestrictNamespaces does
+# not. Do not reintroduce it without re-testing thread creation under it.
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 MemoryMax=1G

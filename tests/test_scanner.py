@@ -85,13 +85,47 @@ class TestScanner:
         result = scanner.scan_file(f)
         assert result.verdict == Verdict.CLEAN
 
-    def test_heuristic_malicious(self, tmp_path):
+    def test_single_heuristic_signal_is_suspicious_not_malicious(self, tmp_path):
+        """One rule family is a signal, not a verdict (P0-4).
+
+        Under the current policy a single high-severity heuristic hit is
+        SUSPICIOUS: requiring two independent signals is what stops a
+        legitimate analytics iframe or .htaccess migration from being
+        auto-quarantined in active mode. The test previously asserted
+        MALICIOUS, which encoded the old behaviour.
+
+        The scanner is built without YARA here: a YARA match is strong evidence
+        and legitimately escalates to MALICIOUS on its own, which would mask the
+        heuristic-only rule this test is about (yara-python is installed on some
+        CI hosts and not others).
+        """
+        from pillar.scanner.yara_engine import YaraEngine
+
         f = tmp_path / "evil.php"
-        f.write_text("<?php eval(gzinflate(base64_decode('AAAA'))); $_REQUEST['c'](); ?>")
+        f.write_text("<?php eval(gzinflate(base64_decode('AAAA'))); ?>")
+        cache = IntelCache(tmp_path / "intel.db")
+        # An empty rules directory means no YARA evidence can escalate the
+        # verdict, so this measures the heuristic aggregation rule alone.
+        empty_rules = tmp_path / "no-yara"
+        empty_rules.mkdir()
+        scanner = Scanner(cache, YaraEngine(empty_rules), heuristics_enabled=True)
+        result = scanner.scan_file(f)
+        assert result.verdict == Verdict.SUSPICIOUS, result.reasons
+        assert any("PHP_EVAL_CHAIN" in r for r in result.reasons)
+
+    def test_two_independent_heuristic_signals_are_malicious(self, tmp_path):
+        """Two different rule families do reach MALICIOUS."""
+        f = tmp_path / "evil.php"
+        f.write_text(
+            "<?php\n"
+            "eval(gzinflate(base64_decode('AAAA')));\n"          # PHP_EVAL_CHAIN
+            "eval($_POST['cmd']);\n"                              # PHP_EVAL_REQUEST
+            "?>"
+        )
         scanner = self._scanner(tmp_path, [])
         result = scanner.scan_file(f)
-        assert result.verdict == Verdict.MALICIOUS
-        assert any("PHP_EVAL_CHAIN" in r for r in result.reasons)
+        assert result.verdict == Verdict.MALICIOUS, result.reasons
+        assert len(set(result.heuristic_hits)) >= 2, result.heuristic_hits
 
     def test_yara_builtin_rules_on_data(self):
         """YARA matches webshell content in memory (avoids on-disk AV interference)."""
@@ -144,15 +178,41 @@ class TestScanner:
         assert engine.skipped_count >= 1
         assert any(m.rule == "Good_Marker" for m in engine.scan_data(b"GOODMARKER"))
 
-    def test_scan_tree_skips_vendor(self, tmp_path):
+    def test_scan_tree_scans_vendor(self, tmp_path):
+        """Dependency folders are NOT pruned.
+
+        Attackers hide webshells under ``wp-content/plugins/*/vendor`` and
+        ``node_modules/<pkg>/`` exactly because scanners traditionally skip
+        dependency folders, and the web server still executes a PHP file found
+        there. Skipping these made every such payload invisible, so the walker
+        must scan them. This test used to assert the opposite.
+        """
         (tmp_path / "site").mkdir()
         (tmp_path / "site" / "index.php").write_text("<?php echo 1; ?>")
         (tmp_path / "site" / "vendor").mkdir()
         (tmp_path / "site" / "vendor" / "evil.php").write_text(
             "<?php eval(gzinflate(base64_decode('AAAA'))); ?>"
         )
+        (tmp_path / "site" / "node_modules" / "pkg").mkdir(parents=True)
+        (tmp_path / "site" / "node_modules" / "pkg" / "payload.php").write_text(
+            "<?php eval(gzinflate(base64_decode('AAAA'))); ?>"
+        )
         scanner = self._scanner(tmp_path, [])
         results = scanner.scan_tree(tmp_path / "site")
         paths = {Path(r.path).name for r in results}
         assert "index.php" in paths
-        assert "evil.php" not in paths
+        assert "evil.php" in paths, "a webshell under vendor/ must be scanned"
+        assert "payload.php" in paths, "a webshell under node_modules/ must be scanned"
+
+    def test_scan_tree_still_prunes_vcs_and_cache_dirs(self, tmp_path):
+        """Only directories no web request can execute may be pruned."""
+        site = tmp_path / "site"
+        site.mkdir()
+        (site / "index.php").write_text("<?php echo 1; ?>")
+        for skipped in (".git", "__pycache__", ".pillar"):
+            d = site / skipped
+            d.mkdir()
+            (d / "hidden.php").write_text("<?php eval(gzinflate(base64_decode('AAAA'))); ?>")
+        scanner = self._scanner(tmp_path, [])
+        names = {Path(r.path).name for r in scanner.scan_tree(site)}
+        assert names == {"index.php"}, names

@@ -582,15 +582,30 @@ sub render {
     my ( $template, $vars ) = @_;
 
     if ($HAS_CPANEL_TEMPLATE) {
-        my $ok = eval {
+        # Cpanel::Template::process_template() does not die when it cannot find
+        # a registered template set: it simply prints nothing. Trusting its
+        # return value therefore yields a page with CGI headers and an empty
+        # body -- a blank plugin page in WHM. Capture what it emits and only
+        # accept the cPanel renderer if it actually produced a page.
+        my $captured = '';
+        my $ok       = eval {
+            local $SIG{__WARN__} = sub { };
+            open my $fh, '>', \$captured or die "in-memory handle: $!";
+            my $old = select $fh;
             Cpanel::Template::process_template(
                 'pillar',
                 { %$vars, page_template => $template }
             );
+            select $old;
+            close $fh;
             1;
         };
-        return if $ok;
-        # Fall through: a broken TT install must not break the admin UI.
+        if ( $ok && length($captured) > 256 ) {
+            print $captured;
+            return;
+        }
+        # Fall through: no usable cPanel template set (or a broken TT install
+        # must not break the admin UI) -- use the engine bundled with Pillar.
     }
 
     my $engine = Pillar::MiniTT->new( include_path => [$TEMPLATE_DIR] );
