@@ -28,6 +28,7 @@
 
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(ZTS)
@@ -116,6 +117,23 @@ static PHP_INI_MH(OnUpdateMode)
 
 static bool pillar_mode_is_block(void)
 {
+    /*
+     * The operator-facing switch is PILLAR_WAF_MODE in the environment, which
+     * is what the PHP sensor reads and what the docs tell people to set.
+     * pillar_waf.mode (INI) is the fallback for deployments that cannot set
+     * environment variables for PHP-FPM.
+     *
+     * Both must be honoured, and the environment must win: the extension and
+     * the sensor deliberately define the SAME function names so the sensor can
+     * prefer the faster C path, which means whatever this function returns is
+     * the final answer whenever the extension is loaded. Reading only the INI
+     * left a server in "logs every attack, blocks none" while the operator had
+     * PILLAR_WAF_MODE=block set and believed it was protected.
+     */
+    const char *env = getenv("PILLAR_WAF_MODE");
+    if (env != NULL && *env != '\0') {
+        return strcmp(env, "block") == 0;
+    }
     const char *mode = INI_STR("pillar_waf.mode");
     return mode != NULL && strcmp(mode, "block") == 0;
 }
@@ -197,10 +215,20 @@ static pcre2_code *pillar_compile_pattern(const char *pattern, size_t len)
     PCRE2_SIZE erroffset;
     pcre2_code *re;
 
+    /*
+     * PCRE2_CASELESS is required, not cosmetic: every rule in the pack is
+     * written for case-insensitive matching (the PHP sensor wraps each one as
+     * /(pattern)/i), and SQL keywords are commonly sent upper-case. Without it
+     * "UNION SELECT" slips past a rule written to catch "union select", which
+     * was a real bypass observed on the test server -- the same extension
+     * blocked XSS and traversal while letting upper-case SQLi through.
+     *
+     * PCRE2_NEVER_UTF/UCP stay: input is opaque bytes, not text.
+     */
     re = pcre2_compile(
         (PCRE2_SPTR) pattern,
         len,
-        PCRE2_NEVER_UTF | PCRE2_NEVER_UCP, /* no /u semantics: input is opaque bytes */
+        PCRE2_NEVER_UTF | PCRE2_NEVER_UCP | PCRE2_CASELESS,
         &errcode,
         &erroffset,
         NULL);

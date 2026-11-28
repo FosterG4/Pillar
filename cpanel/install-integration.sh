@@ -32,6 +32,8 @@ ENV_FILE=$CONF_DIR/pillar.env
 WHM_CONF=$CONF_DIR/whm.conf
 USER_CONF=$CONF_DIR/user.conf
 CPANEL_PERL=/usr/local/cpanel/3rdparty/bin/perl
+PREFIX=${PILLAR_PREFIX:-/opt/pillar}
+STATE_DIR=${PILLAR_STATE_DIR:-/var/lib/pillar}
 
 DRY_RUN=0
 DO_PHP=1
@@ -244,6 +246,68 @@ step "WAF for EasyApache 4 PHP versions"
 # per-PHP-version, and cPanel routinely has several installed. Build against
 # every version that has phpize; skip the rest without failing.
 
+# Generate the C extension's line format from the canonical JSON rule pack.
+#
+# This is not optional: the extension and the PHP sensor deliberately define the
+# SAME function names so the sensor can use the faster C path. If the extension
+# is loaded with no rules_path it still defines pillar_waf_inspect(), the
+# sensor's `if (!function_exists(...))` guard then skips its own implementation,
+# and the WAF matches nothing while looking healthy. That was a real silent
+# failure on the test server, so the rules file is produced before the build.
+WAF_RULES_TXT="$STATE_DIR/waf-rules/pillar.rules"
+WAF_RULES_JSON="$REPO_DIR/waf/rules/builtin.json"
+if [ "$DRY_RUN" -eq 1 ]; then
+    say "  [dry-run] generate $WAF_RULES_TXT from $WAF_RULES_JSON"
+elif [ -f "$WAF_RULES_JSON" ] && [ -x "$PREFIX/venv/bin/python" ]; then
+    mkdir -p "$(dirname "$WAF_RULES_TXT")"
+    if "$PREFIX/venv/bin/python" - "$WAF_RULES_JSON" "$WAF_RULES_TXT" <<'PY' 2>/tmp/pillar-waf-rules.log
+import json
+import sys
+from pathlib import Path
+
+source, target = Path(sys.argv[1]), Path(sys.argv[2])
+# JSON -> one "id|severity|sources|pattern" line per rule. Kept in the installer
+# rather than importing the hub's converter, so the client has no dependency on
+# the hub repo.
+
+pack = json.loads(source.read_text(encoding="utf-8"))
+lines = [
+    "# Generated from waf/rules/builtin.json by cpanel/install-integration.sh",
+    "# Format: id|severity|sources|pattern",
+]
+count = 0
+for rule in pack.get("rules", []):
+    rule_id = str(rule.get("id") or "").strip()
+    severity = str(rule.get("severity") or "").strip()
+    pattern = rule.get("pattern") or ""
+    if not rule_id or not pattern or not severity:
+        continue
+    targets = rule.get("targets") or ["GET", "POST", "COOKIE"]
+    lowered = {str(t).lower() for t in targets}
+    sources = []
+    if lowered & {"get", "post", "cookie", "param", "params"}:
+        sources.append("param")
+    if "ua" in lowered or "user-agent" in lowered or "user_agent" in lowered:
+        sources.append("ua")
+    if not sources:
+        sources.append("param")
+    # The pattern field may contain '|' freely: the C parser finds only the
+    # first three separators with memchr() and takes the rest as the pattern.
+    # An earlier version of this converter escaped '|' to \x7c, which silently
+    # turned regex alternation into a literal character -- the SQLi time-based
+    # rule stopped matching altogether.
+    lines.append(f"{rule_id}|{severity}|{','.join(sources)}|{pattern}")
+    count += 1
+target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+print(f"wrote {count} rule line(s)")
+PY
+    then
+        ok "generated $(grep -c '|' "$WAF_RULES_TXT" 2>/dev/null) WAF rule line(s) for the C extension"
+    else
+        warn "could not generate the C extension rules ($(tail -1 /tmp/pillar-waf-rules.log 2>/dev/null))"
+    fi
+fi
+
 install_sensor_for() {
     _ver_dir=$1
     _name=$(basename "$_ver_dir")
@@ -302,9 +366,25 @@ EOF
             _extdir=$("$_php" -i 2>/dev/null | sed -n 's/^extension_dir => \([^ ]*\).*/\1/p' | head -1)
             [ -n "$_extdir" ] || _extdir="$_ver_dir/root/usr/lib64/php/modules"
             if [ -f "$_extdir/pillar_waf.so" ]; then
-                cat > "$_ini_dir/99-pillar-waf.ini" <<'EOF'
+                # pillar_waf.mode is NOT set here on purpose. The extension
+                # defaults to "monitor", and this file's job is to supply the
+                # rules; the block/monitor decision belongs to the operator via
+                # PILLAR_WAF_MODE in the environment the PHP process runs with.
+                # Pinning it here would silently override that and leave a
+                # server that logs attacks but never blocks them -- which is
+                # exactly what happened the first time this was installed.
+                cat > "$_ini_dir/99-pillar-waf.ini" <<EOF
 ; Pillar WAF Zend extension (installed by cpanel/install-integration.sh)
 extension=pillar_waf.so
+; The extension and the PHP sensor deliberately share function names so the
+; sensor can prefer the faster C implementation. That only works if the
+; extension has rules: with an empty rules_path it defines the functions and
+; matches nothing, and the sensor's own PHP implementation is skipped by its
+; function_exists() guard -- so the WAF silently protects nothing.
+;
+; Change the mode with PILLAR_WAF_MODE in the PHP-FPM/CLI environment, then
+; reload the service; do not hardcode it here.
+pillar_waf.rules_path = $WAF_RULES_TXT
 EOF
                 chmod 0644 "$_ini_dir/99-pillar-waf.ini"
                 ok "extension built and enabled for $_name ($_extdir)"

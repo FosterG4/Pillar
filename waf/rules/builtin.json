@@ -84,7 +84,7 @@
     },
     {
       "id": "PILLAR-XSS-EVENT",
-      "severity": "medium",
+      "severity": "high",
       "action": "block",
       "targets": ["GET", "POST", "COOKIE"],
       "pattern": "\\bon(error|load|click|mouseover|focus|submit)\\s*=",

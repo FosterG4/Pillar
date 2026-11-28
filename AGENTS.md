@@ -40,9 +40,9 @@ the Known gaps section.
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 1017 tests (912 unit + 105 integration), ruff clean, mypy clean (44 files).**
+**Gate: 1044 tests (921 unit + 105 integration), ruff clean, mypy clean (44 files).**
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
-23 WHM, 54 user-plugin, 132 deploy (verified on AlmaLinux 10.3 + cPanel 11.138
+23 WHM, 54 user-plugin, 133 deploy (verified on AlmaLinux 10.3 + cPanel 11.138
 and on Debian 12).
 
 Phase 8 fixed the three defects that made active mode *actively destructive*:
@@ -87,6 +87,37 @@ Rules for future changes:
   and left a crash-loop with no socket.
 
 ### Known gaps
+
+**WAF: extension and sensor share function names by design.** The C extension
+and the PHP sensor define the *same* functions (`pillar_waf_inspect`,
+`pillar_waf_should_block`, ...) so the sensor can prefer the faster C path —
+its `if (!function_exists(...))` guard skips the PHP version when the extension
+is loaded. **That only works when the extension actually has rules.** With an
+empty `pillar_waf.rules_path` it defines the functions, matches nothing, and the
+sensor's own implementation is never installed: the WAF silently protects
+nothing while every health check looks fine.
+
+Three field bugs came out of this on the real cPanel host, all now fixed and
+pinned by `tests/test_waf_deploy.py`:
+
+1. the installer enabled the extension but never generated its rule file
+   (`/var/lib/pillar/waf-rules/pillar.rules`);
+2. the generated ini pinned `pillar_waf.mode = monitor`, overriding the
+   operator's `PILLAR_WAF_MODE=block` — attacks were logged as `action: monitor`
+   and served with HTTP 200;
+3. the extension compiled patterns **without `PCRE2_CASELESS`**, so
+   `UNION SELECT` slipped past a rule written for `union select`, while the same
+   extension blocked XSS. Every rule in the pack is written for `/i` matching.
+
+Rules for future changes:
+- Never edit one side of the shared function names without the other.
+- Never pin `pillar_waf.mode` in an ini; the environment variable is the
+  operator-facing switch and both halves must read it.
+- `cpanel/install-integration.sh` must keep generating the rules file before it
+  builds the extension.
+
+Verified on AlmaLinux 10.3 + cPanel 11.138: 10/10 attack classes blocked with
+403 and logged `action: block`, 5/5 benign requests served with 200.
 
 **Cleaner span granularity (mitigated).** `detect_injections()` returns the span
 the *heuristic matched* — for `eval($_POST["cmd"]);` that is `eval($_POST`, not

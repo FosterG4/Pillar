@@ -402,7 +402,7 @@ What it does, in order:
 | `pillar-watch.service` | `/opt/pillar/venv/bin/pillar watch` | Roots from `PILLAR_WATCH_PATHS` + the watch registry. `Restart=on-failure`, `RestartSec=10`, `ReadOnlyPaths=/home` |
 | `pillar-remediate.service` | `/opt/pillar/venv/bin/pillar remediate-serve` | **Runs as root** — the only process that writes under `/home`. `RestrictAddressFamilies=AF_UNIX` (no network), `ProtectHome=no`, `ReadWritePaths=/home …`. Reads its allowlist from `/var/lib/pillar/remediate.sock` clients |
 
-The watcher, API and intel units run as `pillar:pillar` with the hardening set
+The first three run as `pillar:pillar` with the hardening set
 documented in [`deploy/README.md`](../deploy/README.md#hardening) and analysed
 in [security-model.md](security-model.md#38-systemd-hardening). They are
 **read-only** on `/home`.
@@ -612,6 +612,23 @@ All optional. Set them in the pool (`env[...]`), in the vhost, or in
 | `PILLAR_WAF_ML_TIMEOUT_MS` | `150` | Hard timeout for the ML call, clamped to 10–2000 ms |
 | `PILLAR_WAF_SITE` | *(derived)* | Site id for the per-site baseline; defaults to the vhost |
 | `PILLAR_API_TOKEN` | *(empty)* | Bearer token for the agent API. **ML is skipped when empty** |
+
+> **`PILLAR_WAF_MODE` is the only block/monitor switch.** When the C extension
+> is loaded it *shares function names with the PHP sensor* (so the sensor can
+> use the faster C path), which means the extension's answer to "should this
+> block?" is final. It reads `PILLAR_WAF_MODE` first and falls back to the
+> `pillar_waf.mode` INI setting. **Never pin `pillar_waf.mode` in an ini file**:
+> it silently overrides the environment and leaves a server that logs every
+> attack but blocks none. After changing the variable, reload PHP-FPM
+> (`systemctl reload ea-php83-php-fpm`) — `auto_prepend_file` is read per
+> request, but the extension's mode is resolved when the module initialises.
+
+> **The extension needs a rule file.** `cpanel/install-integration.sh` generates
+> `/var/lib/pillar/waf-rules/pillar.rules` from `waf/rules/builtin.json` and
+> points `pillar_waf.rules_path` at it. With an empty `rules_path` the extension
+> still defines the WAF functions, so the sensor's own PHP implementation is
+> never installed and the WAF matches nothing. Verify with
+> `php -r 'echo pillar_waf_rules_count();'` — it must not be `0`.
 
 ### 8.5 Verify the sensor
 
