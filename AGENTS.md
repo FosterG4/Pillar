@@ -40,18 +40,19 @@ the Known gaps section.
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 1057 tests (952 unit + 105 integration); 1040 passed, 17 skipped.**
+**Gate: 1058 tests (953 unit + 105 integration); 1041 passed, 17 skipped.**
 ruff clean, mypy clean (44 files).
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
 24 WHM, 54 user-plugin, 133 deploy.
 
 **Install paths verified end to end on real hosts, not just unit-tested:**
 `install.sh` on AlmaLinux 10.3 + cPanel 11.138 (25/25 checks), the **RPM** built
-and installed on AlmaLinux 10.3 (23/23), and the **DEB** built and installed on
+and installed on AlmaLinux 10.3 (26/26), and the **DEB** built and installed on
 **Ubuntu 24.04** (24/24). Each run covers: token generated, env file `0640`,
 `pillar_common` importable, every unit present and active, `pillar.db`
 group-writable by the service user, socket `root:pillar 0660`, every API route,
-and a live scan that detects a synthetic webshell and persists the finding.
+a live scan that detects a synthetic webshell and persists the finding, and
+`pillar_waf_rules_count() > 0`.
 
 Phase 8 fixed the three defects that made active mode *actively destructive*:
 quarantine ran before cleaning, so a repairable file was deleted from the web

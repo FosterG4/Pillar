@@ -115,16 +115,18 @@ def find_pack(start: Path | None = None) -> Path | None:
     if start is not None:
         here = start.resolve()
         candidates.extend([here, *here.parents])
-    # A package install puts the tree at /usr/lib/pillar, but the venv sits at
-    # /opt/pillar/venv and only the *package* is copied into it -- so the pack is
-    # a sibling of the venv's site-packages, not of the importable module.
+    # A package install puts the tree at /usr/lib/pillar (RPM) or
+    # /usr/share/pillar/src (DEB), and only the *package* is copied into the
+    # venv -- so the pack is a sibling of the venv's site-packages, not of the
+    # importable module. Both layouts are listed explicitly.
     candidates.extend(
         [
             Path(__file__).resolve().parent.parent.parent,
             Path("/usr/lib/pillar"),
+            Path("/usr/share/pillar/src"),
             Path("/usr/share/pillar"),
-            Path("/opt/pillar"),
             Path("/opt/pillar/lib/pillar"),
+            Path("/opt/pillar"),
         ]
     )
     for base in candidates:

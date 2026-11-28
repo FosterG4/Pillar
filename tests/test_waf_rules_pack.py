@@ -131,6 +131,28 @@ def test_find_pack_locates_a_checkout() -> None:
     assert find_pack(REPO / "pillar") is not None
 
 
+def test_find_pack_covers_every_install_layout() -> None:
+    """Every layout the packaging produces must be searched.
+
+    This is a prose check on purpose: the failure it guards against is a
+    missing search path, which cannot be reproduced in a test that only sees
+    the source tree. The DEB puts the pack at /usr/share/pillar/src/waf/rules
+    and the RPM at /usr/lib/pillar/waf/rules, while the *module* is imported
+    from the venv's site-packages -- so neither layout is reachable by walking
+    up from ``__file__``. An install that misses this ships a WAF that is
+    loaded and matches nothing.
+    """
+    import inspect
+
+    source = inspect.getsource(find_pack)
+    for layout in (
+        "/usr/lib/pillar",  # RPM %{_prefix}/lib/pillar
+        "/usr/share/pillar/src",  # DEB usr/share/pillar/src
+        "/opt/pillar",  # install.sh prefix
+    ):
+        assert layout in source, f"find_pack must search {layout}"
+
+
 def test_ensure_installed_returns_none_without_a_pack(tmp_path: Path) -> None:
     """A host with no rule pack must not crash; the extension is simply unarmed."""
     empty = tmp_path / "empty"
