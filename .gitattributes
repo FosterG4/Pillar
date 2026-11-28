@@ -1,0 +1,17 @@
+# Line-ending policy.
+#
+# Every file is stored with LF in the repository. `text=auto` lets git pick the
+# platform-native endings on checkout, except for the files below, which a Linux
+# shell executes and therefore must stay LF everywhere.
+#
+# Reason: with git's default Windows setting (core.autocrlf=true) a fresh
+# checkout gives these scripts CRLF endings, so `sh deploy/tests/test_deploy.sh`
+# fails with "syntax error near unexpected token" — 10 spurious failures before
+# the suite ever reaches an assertion.
+
+* text=auto
+
+*.sh                        text eol=lf
+*.service                   text eol=lf
+deploy/deb/debian/postinst  text eol=lf
+deploy/deb/debian/prerm     text eol=lf
