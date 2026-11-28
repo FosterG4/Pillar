@@ -728,7 +728,11 @@ def _intel_payload(state: AppState) -> IntelResponse:
         for feed, (last_sync, items) in state.cache.sync_state().items()
     ]
     feed_files: list[IntelFeedFileModel] = []
-    for name in ("yaraify_rules", "urlhaus_urls"):
+    # The artifacts a hub snapshot installs. Enumerated from
+    # HubClient._apply_waf_and_ml -- there are no per-feed names any more, and
+    # leaving the dead ones here (yaraify_rules, urlhaus_urls) meant this list
+    # was always empty in hub mode.
+    for name in ("hub_waf_rules", "hub_waf_rules_c", "hub_ml_model", "hub_yara_rules"):
         record = state.cache.feed_file(name)
         if record is not None:
             feed_files.append(

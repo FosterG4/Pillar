@@ -22,6 +22,11 @@ WORKDIR /src
 # dependency layer.
 COPY pyproject.toml README.md ./
 COPY pillar ./pillar
+# pillar_common holds the frozen signed-bundle schema and the verification
+# library. pyproject.toml packages it, and without it `pillar intel sync` dies
+# with "ModuleNotFoundError: No module named 'pillar_common'" — the same gap the
+# RPM and DEB had. Copying only `pillar` here hid it in the test image.
+COPY pillar_common ./pillar_common
 
 RUN pip install ".[api,yara]"
 

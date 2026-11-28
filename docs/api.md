@@ -418,13 +418,13 @@ Response `200`:
 
 ```json
 {
-  "counts": {"malwarebazaar": 1200, "otx": 340},
+  "counts": {"malwarebazaar": 1200, "urlhaus": 340},
   "sync_state": [
-    {"feed": "malwarebazaar_recent", "last_sync": 1717000000, "items": 512}
+    {"feed": "hub", "last_sync": 1717000000, "items": 512}
   ],
   "feed_files": [
     {
-      "feed": "yaraify_rules",
+      "feed": "hub_yara_rules",
       "path": "/var/lib/pillar/yara-rules",
       "sha256": "…",
       "size": 2147483,
@@ -435,8 +435,14 @@ Response `200`:
 }
 ```
 
-`feed_files` only ever contains `yaraify_rules`, `urlhaus_clamav` and
-`urlhaus_urls` — those are the three names the handler looks up.
+`counts` is keyed by indicator **source**, preserving the name of the feed each
+indicator actually came from (`malwarebazaar`, `urlhaus`, ...) rather than
+relabelling everything `hub` — otherwise the per-source numbers would be a lie.
+
+`sync_state` has one entry, `hub`: it is the only sync job. `feed_files` holds
+the four artifacts a snapshot installs — `hub_waf_rules`, `hub_waf_rules_c`,
+`hub_ml_model`, `hub_yara_rules` — with the checksum and size of each, so an
+operator can see exactly what is on disk.
 
 | Status | When |
 |---|---|

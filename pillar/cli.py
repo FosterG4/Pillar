@@ -6,11 +6,12 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import typer
 
 from pillar import __version__
-from pillar.config import Mode, Settings, load_settings
+from pillar.config import HubConfigError, Mode, Settings, load_settings
 from pillar.findings_db import FindingsDB
 from pillar.intel.cache import IntelCache
 from pillar.intel.scheduler import IntelScheduler
@@ -522,13 +523,28 @@ def intel_sync(
     only: str = typer.Option(  # noqa: B008
         "",
         "--only",
-        help="Comma-separated feed names to sync (default: all enabled). "
-        "e.g. yaraify_rules,urlhaus_urls,mb_batch_hourly",
+        help="Comma-separated job names to run (default: all). There is one "
+        "source, so the only job is 'hub'.",
     ),
 ) -> None:
-    """Run one sync pass across all configured feeds."""
+    """Sync threat intel from the Pillar hub.
+
+    Exits non-zero when the hub is not configured, so the systemd intel unit
+    shows as failed instead of quietly syncing nothing. A sync that runs but
+    finds the hub unreachable still exits 0 with ``-1`` for the job: that is
+    fail-open, and the previous snapshot keeps working.
+    """
     settings, cache, _db, _vault = _ctx()
-    scheduler = IntelScheduler(settings, cache)
+    try:
+        scheduler = IntelScheduler(settings, cache)
+    except HubConfigError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        typer.echo(
+            "Pillar has no standalone feed mode. Set PILLAR_HUB_URL and "
+            "PILLAR_HUB_PUBKEYS in /etc/pillar/pillar.env.",
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
     results = scheduler.sync_once()
     if only:
         wanted = {n.strip() for n in only.split(",") if n.strip()}
@@ -539,15 +555,43 @@ def intel_sync(
 
 @intel_app.command("status")
 def intel_status() -> None:
-    """Show feed sync state, downloaded artifacts and cache counts."""
+    """Show hub sync state, snapshot age/staleness, artifacts and cache counts."""
     settings, cache, _db, _vault = _ctx()
+    # The artifacts a hub snapshot installs. Enumerated from
+    # HubClient._apply_waf_and_ml; there are no per-feed names any more.
     feeds = {
         name: cache.feed_file(name)
-        for name in ("yaraify_rules", "urlhaus_urls")
+        for name in ("hub_waf_rules", "hub_waf_rules_c", "hub_ml_model", "hub_yara_rules")
     }
+    # Snapshot age and staleness. Without this "stale" existed only inside the
+    # code: health() computed it, but no operator-facing surface reported it, so
+    # a server that had silently stopped syncing looked healthy.
+    hub_health: dict[str, Any] = {}
+    if settings.hub_configured:
+        try:
+            from pillar.intel.hub import HubClient
+            from pillar_common.bundle import load_public_keys
+
+            client = HubClient(
+                cache,
+                None,  # type: ignore[arg-type]
+                hub_url=settings.hub_url,
+                public_keys=load_public_keys(settings.hub_pubkeys.get_secret_value()),
+                channel=settings.hub_channel,
+                state_dir=settings.state_dir,
+                max_stale_hours=settings.hub_max_stale_hours,
+            )
+            hub_health = client.health()
+        except Exception as exc:  # noqa: BLE001 - status must never fail hard
+            hub_health = {"error": str(exc)}
     typer.echo(
         json.dumps(
             {
+                "hub_configured": settings.hub_configured,
+                "hub_url": settings.hub_url,
+                "hub_channel": settings.hub_channel,
+                "hub_max_stale_hours": settings.hub_max_stale_hours,
+                "hub_health": hub_health,
                 "counts": cache.counts_by_source(),
                 "sync_state": cache.sync_state(),
                 "feed_files": feeds,

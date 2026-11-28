@@ -17,10 +17,17 @@ Related documents:
 - [`cpanel/user-plugin/README.md`](../cpanel/user-plugin/README.md)
 - [`cpanel/hooks/README.md`](../cpanel/hooks/README.md)
 - [`docs/ml-model.md`](ml-model.md) — ML design
+- [`docs/hub.md`](hub.md) — the hub client: settings, staleness, failure paths
 - [`docs/admin-guide.md`](admin-guide.md) — day-to-day operation
 - [`docs/api.md`](api.md) — REST API reference
 - [`docs/security-model.md`](security-model.md) — threat model
 - [`docs/troubleshooting.md`](troubleshooting.md) — symptom → fix
+
+Pillar is the **client**, not the data source. Threat intel reaches this server
+from exactly one place: a **Pillar Hub**, a separate server that collects from the
+upstream feeds, runs a QA gate on the result, signs it and publishes immutable
+snapshots. This server verifies the signature and installs the snapshot. It holds
+no feed credentials and makes no outbound request except to its hub.
 
 ---
 
@@ -28,19 +35,22 @@ Related documents:
 
 | Item | Requirement | Why |
 |---|---|---|
-| OS | AlmaLinux / RHEL / Rocky / Fedora 8, 9 or 10 (also Ubuntu/Debian) | `deploy/install.sh` detects the distro from `/etc/os-release` and uses `dnf`, `yum` or `apt-get` |
+| OS | AlmaLinux / RHEL / Rocky / Fedora 8, 9 or 10 (also Ubuntu/Debian, and CloudLinux) | `deploy/install.sh` detects the distro from `/etc/os-release` and uses `dnf`, `yum` or `apt-get` |
 | Python | **3.11 or newer** | `pyproject.toml` declares `requires-python = ">=3.11"`; the installer probes `python3.13`, `3.12`, `3.11`, `python3` in that order |
 | cPanel/WHM | Any current release with the Jupiter theme | The plugins are Perl CGI + `dynamicui`; the hooks use `/usr/local/cpanel/scripts/<event>` |
 | EasyApache 4 | One PHP build per version you serve (8.1–8.4) | The C extension must be compiled against each `ea-php<XY>` |
 | systemd | Required for the units | `pillar.target`, `pillar-intel.timer`, `pillar-api.service`, `pillar-watch.service` |
-| Disk | ~200 MB for the venv + package; **≥ 2 GB** for `/var/lib/pillar` | YARAify rule pack (~2 MB compressed, up to 256 MB uncompressed cap), URLhaus ClamAV DB, SQLite cache, quarantine vault |
+| Disk | ~200 MB for the venv + package; **≥ 2 GB** for `/var/lib/pillar` | Hub snapshots (a staging copy plus the retained snapshots), the YARA rule pack, the WAF rule pack, the ML model, SQLite cache, quarantine vault |
 | RAM | 512 MB free is enough; units cap at `MemoryMax=1G` | `pillar-api.service` and `pillar-watch.service` each set `MemoryMax=1G`, `CPUQuota=50%` |
-| Network egress | HTTPS to `mb-api.abuse.ch`, `yaraify.abuse.ch`, `urlhaus-api.abuse.ch`, `datalake.abuse.ch`, `otx.alienvault.com` | The only outbound traffic the agent makes |
+| Network egress | HTTPS to **your Pillar Hub** only | The only outbound traffic the agent makes. Upstream feeds are the hub's problem |
+| A Pillar Hub | A published snapshot and its base64 ed25519 **public** key | `PILLAR_HUB_URL` and `PILLAR_HUB_PUBKEYS` are required; the installer refuses to finish without them |
 | Root | All install steps run as root | `install.sh` refuses to run otherwise |
 
 The agent itself is pure Python. `yara-python` is an **optional** extra: without
 it the scanner still runs hash lookups and heuristics, and logs
-`yara-python not installed; YARA scanning disabled`.
+`yara-python not installed; YARA scanning disabled`. `cryptography` and
+`zstandard` are **not** optional — verifying and unpacking a hub snapshot needs
+both, so they are hard dependencies of the package.
 
 ---
 
@@ -81,7 +91,12 @@ Extras declared in `pyproject.toml`:
 | `dev` | `pytest>=8`, `ruff>=0.4`, `mypy>=1.10` | development only |
 
 Base dependencies: `httpx>=0.27`, `typer>=0.12`, `pydantic>=2.7`,
-`pydantic-settings>=2.3`, `watchdog>=4.0`.
+`pydantic-settings>=2.3`, `watchdog>=4.0`, `cryptography>=42`, `zstandard>=0.22`.
+
+`cryptography` and `zstandard` were an optional `hub` extra until the standalone
+feed mode was removed. That extra is gone and both are required: an install
+without them cannot verify a snapshot, so it would sync nothing while still
+looking healthy.
 
 `deploy/install.sh` accepts:
 
@@ -98,36 +113,71 @@ Base dependencies: `httpx>=0.27`, `typer>=0.12`, `pydantic>=2.7`,
 ## 3. Configure `/etc/pillar/pillar.env`
 
 `deploy/install.sh` seeds this file from `deploy/config/pillar.env.example` with
-mode `0600 root:pillar` — **only if it does not already exist**. Re-running the
+mode `0640 root:pillar` — **only if it does not already exist**. Re-running the
 installer never clobbers it.
+
+`0640`, not `0600`: the watcher and API run as the `pillar` user and must be able
+to read their own configuration. A `0600` file makes those units die with
+`PermissionError: /etc/pillar/pillar.env`. The group-read bit is the minimum that
+lets the services start; the secrets are still unreadable to anyone else.
 
 Every unit reads it via `EnvironmentFile=-/etc/pillar/pillar.env`. Every
 variable maps to a field on `pillar.config.Settings`; the `PILLAR_` prefix is
 added by pydantic-settings.
 
-### 3.1 The two API keys
+### 3.1 The two hub settings
 
-Both are free.
+Pillar has **no standalone feed mode**. A server gets threat intel from exactly
+one place: a **Pillar Hub**. The hub collects from the upstream feeds, runs a QA
+gate, signs the result and publishes immutable snapshots; this server verifies
+the signature and installs the snapshot. So there is no feed key on this box —
+only the hub's address and the public key it signs with.
 
-| Key | Where to get it | Used by |
+| Setting | Where to get it | Used by |
 |---|---|---|
-| `PILLAR_MALWAREBAZAAR_AUTH_KEY` | <https://auth.abuse.ch/> | MalwareBazaar hash exports, URLhaus ClamAV DB and URL list |
-| `PILLAR_OTX_API_KEY` | <https://otx.alienvault.com/> (Settings → API key) | AlienVault OTX pulse sync |
+| `PILLAR_HUB_URL` | Whoever runs your hub tells you the published web root, e.g. `https://hub.example.net/pillar/` | The channel pointer, the manifest and every snapshot part |
+| `PILLAR_HUB_PUBKEYS` | The hub operator: `pillar-hub keygen` prints the base64 ed25519 **public** key at key-creation time, and `pillar-hub status` shows the key currently in use | Verifying the manifest signature before any field in it is read |
 
-A missing key disables **only** the feeds that need it. The keyless YARAify
-rule pack still syncs, so a server with no keys at all still gets YARA coverage.
+**Both are required.** Without a URL the client has nowhere to fetch from;
+without a pinned key it would have nothing to verify against, so it refuses to
+fetch at all rather than trusting whatever the network returns. A malformed key
+is an error, not a warning that continues.
+
+`PILLAR_HUB_PUBKEYS` accepts a comma-separated list. That list is the key-rotation
+path: a snapshot signed by **any** pinned key is accepted, so the hub can sign
+with a new key while every server still trusts the old one, and the old key is
+removed once every server has synced.
+
+Beware the two easy mistakes: pasting the **private** key (the client has no use
+for it and it must never be on a cPanel server), or pointing `PILLAR_HUB_URL` at
+the hub's repository root instead of the directory that contains `channels/` and
+`snapshots/`.
+
+A server with no hub configured is not broken: `pillar scan`, `pillar watch`, the
+API and the cPanel hooks all keep working, and heuristics plus YARA still flag
+webshells with no intel at all. What fails is the sync, loudly — see
+[§6](#6-first-intel-sync-and-how-to-verify-it).
 
 ### 3.2 Every setting
 
 Defaults below are the literal defaults in `pillar/config.py`. Where a default
 is `None`, the resolved path is shown.
 
-#### Credentials
+#### Pillar Hub (the only threat-intel source)
 
 | Variable | Type | Default | Meaning |
 |---|---|---|---|
-| `PILLAR_MALWAREBAZAAR_AUTH_KEY` | secret | *(empty)* | abuse.ch Auth-Key. Empty disables MalwareBazaar and URLhaus. |
-| `PILLAR_OTX_API_KEY` | secret | *(empty)* | AlienVault OTX API key. Empty disables pulse sync. |
+| `PILLAR_HUB_URL` | str | *(empty)* | Base URL of the hub's published web root, e.g. `https://hub.example.net/pillar/`. **Required to sync.** |
+| `PILLAR_HUB_PUBKEYS` | secret | *(empty)* | Comma-separated base64 ed25519 **public** keys. **Required to sync.** A snapshot signed by any pinned key is accepted, which is the key-rotation path. |
+| `PILLAR_HUB_CHANNEL` | `stable` \| `canary` | `stable` | Which channel pointer to follow. |
+| `PILLAR_HUB_TOKEN` | secret | *(empty)* | Optional bearer token for a private hub. Never logged. |
+| `PILLAR_HUB_INTERVAL_MINUTES` | int | `15` | `>= 5`. Minimum minutes between syncs. An unchanged channel costs one `304` and no download. |
+| `PILLAR_HUB_MAX_STALE_HOURS` | int | `72` | `>= 1`. Past this age the installed snapshot counts as stale. Staleness is a warning, never a failure: it **never** blocks scanning. |
+
+> `pillar-intel.timer` fires every 15 minutes. `PILLAR_HUB_INTERVAL_MINUTES` is a
+> floor inside the client: a longer value skips syncs, a shorter one cannot make
+> the timer fire sooner. See
+> [troubleshooting.md](troubleshooting.md#27-the-sync-interval-seems-to-be-ignored).
 
 #### Paths
 
@@ -137,53 +187,7 @@ is `None`, the resolved path is shown.
 | `PILLAR_QUARANTINE_DIR` | path | *(unset → `<state_dir>/quarantine`)* | Quarantine vault. |
 | `PILLAR_BACKUP_DIR` | path | *(unset → `<state_dir>/backups`)* | Pre-clean copies the injection cleaner writes before editing a file. |
 | `PILLAR_DB_PATH` | path | *(unset → `<state_dir>/pillar.db`)* | SQLite file holding indicators, findings, quarantine records and WAF events. |
-| `PILLAR_YARA_RULES_DIR` | path | *(unset → `<state_dir>/yara-rules`)* | Where the YARAify sync writes `.yar` files and where the scanner compiles from. |
-
-#### Intel sync cadence
-
-| Variable | Type | Default | Constraint | Meaning |
-|---|---|---|---|---|
-| `PILLAR_MB_RECENT_INTERVAL_MINUTES` | int | `15` | `>= 5` | MalwareBazaar `recent.csv` cadence. |
-| `PILLAR_MB_FULL_INTERVAL_HOURS` | int | `24` | `>= 1` | MalwareBazaar `full.csv` cadence. |
-| `PILLAR_OTX_INTERVAL_MINUTES` | int | `60` | `>= 10` | OTX pulse sync cadence. |
-
-> `pillar/intel/scheduler.py` passes these values to each client as its fetch
-> interval. The lower bounds above match the clients' module-level minimums, so
-> a configured cadence is never faster than the feed permits. A cached feed
-> older than its interval is skipped; see
-> [troubleshooting.md](troubleshooting.md#25-intel-cadence-settings-have-no-effect).
-
-#### Additional abuse.ch feeds
-
-| Variable | Type | Default | Meaning |
-|---|---|---|---|
-| `PILLAR_YARAIFY_ENABLED` | bool | `true` | Download the YARAify/YARAhub public rule pack. No key needed. |
-| `PILLAR_YARAIFY_INTERVAL_MINUTES` | int | `60` | `>= 5`. Passed to the client as its fetch interval. |
-| `PILLAR_URLHAUS_ENABLED` | bool | `true` | Download the URLhaus ClamAV DB and URL list. Requires the abuse.ch key. |
-| `PILLAR_URLHAUS_INTERVAL_MINUTES` | int | `15` | `>= 5`. Passed to the client as its fetch interval. |
-| `PILLAR_MB_BATCHES_ENABLED` | bool | `false` | Download MalwareBazaar hourly/daily sample batches and derive hashes. Samples are never written to disk. |
-| `PILLAR_MB_BATCHES_KIND` | `hourly` \| `daily` | `hourly` | Which batch cadence to follow. |
-
-#### Pillar Hub (central intel source, optional)
-
-A hub is a central server that runs the feed clients once and publishes signed,
-versioned snapshots. Clients that set `PILLAR_INTEL_SOURCE=hub` pull those
-snapshots instead of each polling abuse.ch, so the MalwareBazaar and OTX keys
-above are then **not used at all**.
-
-| Variable | Type | Default | Meaning |
-|---|---|---|---|
-| `PILLAR_INTEL_SOURCE` | `standalone` \| `hub` | `standalone` | `standalone` behaves exactly as before. |
-| `PILLAR_HUB_URL` | url | *(empty)* | Base URL of the hub's published web root, e.g. `https://hub.example.net/pillar`. |
-| `PILLAR_HUB_PUBKEYS` | str | *(empty)* | Comma-separated base64 Ed25519 public keys. A snapshot signed by **any** pinned key is accepted, which is the key-rotation path. Required in hub mode: without it the client refuses to trust anything and logs that no intel will sync. |
-| `PILLAR_HUB_CHANNEL` | `stable` \| `canary` | `stable` | Which channel pointer to follow. |
-| `PILLAR_HUB_TOKEN` | secret | *(empty)* | Optional bearer token for a private hub. Never logged. |
-| `PILLAR_HUB_INTERVAL_MINUTES` | int | `15` | `>= 5`. How often to poll the channel pointer. |
-| `PILLAR_HUB_MAX_STALE_HOURS` | int | `72` | `>= 1`. Past this age the health endpoint and the WHM page report the intel as stale. It **never** blocks scanning. |
-
-Hub mode requires the optional extra: `pip install 'pillar-security[hub]'`
-(pulls in `cryptography` and `zstandard`). Without it, hub mode logs an error
-and syncs nothing rather than failing to start.
+| `PILLAR_YARA_RULES_DIR` | path | *(unset → `<state_dir>/yara-rules`)* | Where the hub sync installs `.yar` files and where the scanner compiles from. After a sync it contains **exactly** the snapshot's rules. |
 
 #### Machine learning
 
@@ -259,30 +263,25 @@ Because the units use `EnvironmentFile=-/etc/pillar/pillar.env`, adding
 ### 3.3 A complete server env file
 
 ```ini
-# /etc/pillar/pillar.env — mode 0600 root:pillar
+# /etc/pillar/pillar.env — mode 0640 root:pillar
 
-PILLAR_MALWAREBAZAAR_AUTH_KEY=<from https://auth.abuse.ch/>
-PILLAR_OTX_API_KEY=<from https://otx.alienvault.com/>
+# Threat intel: one Pillar Hub. This server holds no feed credentials.
+# The installer refuses to finish without the first two.
+PILLAR_HUB_URL=https://hub.example.net/pillar/
+PILLAR_HUB_PUBKEYS=<the hub's base64 ed25519 public key>
+PILLAR_HUB_CHANNEL=stable
+# PILLAR_HUB_TOKEN=<only if your hub requires authentication>
+PILLAR_HUB_INTERVAL_MINUTES=15
+PILLAR_HUB_MAX_STALE_HOURS=72
 
 PILLAR_STATE_DIR=/var/lib/pillar
 PILLAR_QUARANTINE_DIR=/var/lib/pillar/quarantine
 PILLAR_BACKUP_DIR=/var/lib/pillar/backups
 PILLAR_DB_PATH=/var/lib/pillar/pillar.db
 
-PILLAR_MB_RECENT_INTERVAL_MINUTES=15
-PILLAR_MB_FULL_INTERVAL_HOURS=24
-PILLAR_OTX_INTERVAL_MINUTES=60
-
 # Watcher: roots and coalescing window (also: the watch registry)
 PILLAR_WATCH_PATHS=/home
 PILLAR_WATCH_DEBOUNCE_SECONDS=2.0
-
-PILLAR_YARAIFY_ENABLED=true
-PILLAR_YARAIFY_INTERVAL_MINUTES=60
-PILLAR_URLHAUS_ENABLED=true
-PILLAR_URLHAUS_INTERVAL_MINUTES=15
-PILLAR_MB_BATCHES_ENABLED=false
-PILLAR_MB_BATCHES_KIND=hourly
 
 PILLAR_ML_ENABLED=true
 PILLAR_ML_SUPERVISED_BLOCK=0.90
@@ -307,11 +306,20 @@ PILLAR_API_PORT=8410
 PILLAR_API_SCAN_ROOTS=/home:/var/www:/tmp
 ```
 
+There are deliberately no feed keys in this file: this server holds no upstream
+credentials, so there is nothing on a cPanel box worth stealing to read the
+feeds. A server upgraded from the old standalone feed mode may still carry lines
+naming upstream feed credentials and their intervals. They are ignored, and the
+first successful sync removes the state they produced — but delete the lines
+anyway, because one of them is a secret that no longer needs to exist here.
+[hub.md](hub.md#upgrading-a-server-that-ran-the-old-standalone-feed-mode) lists
+them by name.
+
 Then lock it down:
 
 ```bash
 chown root:pillar /etc/pillar/pillar.env
-chmod 0600 /etc/pillar/pillar.env
+chmod 0640 /etc/pillar/pillar.env
 ```
 
 ---
@@ -371,16 +379,27 @@ What it does, in order:
    | `/var/lib/pillar/ml/baselines` | `0750` | `pillar:pillar` |
    | `/var/log/pillar` | `0750` | `pillar:pillar` |
 
+   `/var/lib/pillar/feeds` is a leftover from the removed standalone feed mode.
+   The installer still creates it, and the first successful hub sync removes it
+   once it holds anything. Nothing reads it.
+
 5. Creates `/opt/pillar/venv` and installs the package with `[api,yara]`.
-6. Seeds `/etc/pillar/pillar.env` (only if absent) and re-asserts `0600`.
-7. Installs the five units to `/etc/systemd/system/`.
-8. Probes `import pillar.api.app`; if it fails it writes
-   `/etc/systemd/system/pillar.target.d/10-no-api.conf` to keep the API out of
-   the target. On a complete install the import succeeds and the drop-in is
-   removed.
-9. Installs `/etc/logrotate.d/pillar` and `/usr/lib/tmpfiles.d/pillar.conf`,
-   then runs `systemd-tmpfiles --create`.
-10. `systemctl daemon-reload`, `enable --now pillar-intel.timer`,
+6. Seeds `/etc/pillar/pillar.env` (only if absent) and re-asserts `0640`.
+7. Generates `PILLAR_API_TOKEN` when the env file does not have one, and
+   normalises CRLF line endings (a stray `\r` makes a 43-character token read
+   back as 44 and the API refuses to start).
+8. **Refuses to finish unless `PILLAR_HUB_URL` and `PILLAR_HUB_PUBKEYS` are
+   both set in the env file.** There is no standalone feed mode to fall back to,
+   and a skip flag would just be standalone mode with extra steps. Add both and
+   re-run the installer.
+9. Installs the five units to `/etc/systemd/system/`.
+10. Probes `import pillar.api.app`; if it fails it writes
+    `/etc/systemd/system/pillar.target.d/10-no-api.conf` to keep the API out of
+    the target. On a complete install the import succeeds and the drop-in is
+    removed.
+11. Installs `/etc/logrotate.d/pillar` and `/usr/lib/tmpfiles.d/pillar.conf`,
+    then runs `systemd-tmpfiles --create`.
+12. `systemctl daemon-reload`, `enable --now pillar-intel.timer`,
     `enable --now pillar-remediate.service` (before the others — it creates the
     socket they delegate to), `enable --now pillar-watch.service`, and
     `enable --now pillar-api.service` **only when `PILLAR_API_TOKEN` is set**
@@ -430,12 +449,58 @@ within 15 minutes, and both services are `active (running)`.
 
 ## 6. First intel sync and how to verify it
 
+### Run the sync
+
 ```bash
 systemctl start pillar-intel.service
 journalctl -u pillar-intel.service -n 50 --no-pager
 ```
 
-Then inspect the cache:
+Or by hand, which prints the result dictionary directly:
+
+```bash
+/opt/pillar/venv/bin/pillar intel sync
+```
+
+The client asks for `channels/<channel>.json`, verifies the manifest signature
+against `PILLAR_HUB_PUBKEYS` **before reading any field in it**, checks the
+snapshot is newer than what is installed and not expired, downloads each part
+while checking its size and SHA-256, then swaps it into place. The previous
+snapshot is kept for rollback.
+
+Success looks like a log line naming the version and indicator count, and a
+result dictionary with `"hub": <number of indicators written>`:
+
+```json
+{ "hub": 1200 }
+```
+
+A `-1` means the hub was unreachable or the snapshot was rejected. That is not a
+fatal state: the command still exits 0 and the last good snapshot keeps serving
+the scanner. The log line says which it was and never contains the token or a
+key. The command also prints a `cache:` line with the per-source indicator
+counts.
+
+> **`pillar intel sync` exits non-zero when the hub is not configured**, and names
+> the missing setting. That is deliberate — a failed `pillar-intel.service` is
+> visible, whereas a sync that silently does nothing is not. `pillar scan`,
+> `pillar watch`, the API and the cPanel hooks do **not** validate the hub, so
+> they keep running on a server whose hub settings are missing or wrong.
+
+### What the failure messages mean
+
+| Message | Meaning and fix |
+|---|---|
+| `PILLAR_HUB_URL is required` | No hub URL is configured, and there is no standalone feed mode to fall back to. Set `PILLAR_HUB_URL` to the hub's published web root and re-run. |
+| `PILLAR_HUB_PUBKEYS is required; refusing to sync unverified data` | A URL with no pinned key. Nothing could verify a snapshot, so the client refuses to fetch at all. Paste the hub's base64 ed25519 **public** key. |
+| `PILLAR_HUB_PUBKEYS is malformed` | The value is not a base64 ed25519 public key — a truncated paste, a private key, or extra whitespace/quotes. A malformed key is an error, not a warning that continues. |
+| `channel pointer returned HTTP 404` | `PILLAR_HUB_URL` points somewhere that is not the published web root. The client asks for `<url>/channels/<channel>.json`. |
+| `manifest signature rejected: … does not match any pinned public key` | The snapshot was signed with a different key than this server pins. Usually the hub rotated its key. Add the new key to `PILLAR_HUB_PUBKEYS`, comma-separated with the old one, and remove the old one once every server has synced. |
+
+Each of these is expanded in
+[troubleshooting.md §2](troubleshooting.md#2-pillar-intel-sync-fails).
+
+### Verify with `pillar intel status`
 
 ```bash
 /opt/pillar/venv/bin/pillar intel status
@@ -445,47 +510,71 @@ Expected shape (values will differ):
 
 ```json
 {
-  "counts": {"malwarebazaar": 1200, "otx": 340},
+  "hub_configured": true,
+  "hub_url": "https://hub.example.net/pillar/",
+  "hub_channel": "stable",
+  "counts": {"<source>": 1200},
   "sync_state": {
-    "malwarebazaar_recent": [1717000000, 3600],
-    "yaraify_rules": [1717000100, 1987]
+    "hub": [1717000100, 2040]
   },
   "feed_files": {
-    "yaraify_rules": {
-      "feed": "yaraify_rules",
-      "path": "/var/lib/pillar/yara-rules",
-      "sha256": "…",
-      "size": 2147483,
-      "items": 1987,
-      "fetched_at": 1717000100
-    }
+    "hub_waf_rules": {"feed": "hub_waf_rules", "path": "…/waf-rules/builtin.json", "…": "…"},
+    "hub_waf_rules_c": {"feed": "hub_waf_rules_c", "path": "…/waf-rules/pillar.rules", "…": "…"},
+    "hub_ml_model": {"feed": "hub_ml_model", "path": "…/ml/supervised.json", "…": "…"},
+    "hub_yara_rules": {"feed": "hub_yara_rules", "path": "…/yara-rules.tar.zst", "…": "…"}
   },
   "yara_rules_dir": "/var/lib/pillar/yara-rules"
 }
 ```
 
-Confirm the rule pack landed on disk:
+What to check:
+
+- `hub_configured` is `true`. `false` means the URL or the key is missing and
+  nothing will ever sync — the sync itself would exit non-zero.
+- `hub_url` and `hub_channel` are the values you intended.
+- `counts` is not empty: it holds indicator counts keyed by **source**, and each
+  indicator keeps the name of the feed it actually came from rather than being
+  relabelled `hub`, so the WHM Threat intel page stays truthful.
+- `sync_state` has a `hub` entry whose timestamp is recent.
+- `feed_files` lists the four artifacts a snapshot installs. Each value is the
+  last recorded download: path, SHA-256, size, item count and `fetched_at`. An
+  absent key means the snapshot did not carry that part.
+
+Confirm the YARA rules landed on disk:
 
 ```bash
 ls -1 /var/lib/pillar/yara-rules/*.yar | wc -l
 ```
 
-Expected: a few hundred to a few thousand files. If it is `0`, read
+Expected: the snapshot's rule count. **After a successful sync that directory
+contains exactly the snapshot's rules** — it is replaced atomically, not appended
+to, so a rule the hub withdrew stops running. If the count is `0`, read
 [troubleshooting.md](troubleshooting.md#34-yara-rules-never-appear).
 
-Sync a single feed while debugging:
+### Verify through the API
 
 ```bash
-/opt/pillar/venv/bin/pillar intel sync --only yaraify_rules
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/intel | jq
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/status | jq '.intel, .components'
 ```
 
-Valid `--only` names are the keys the scheduler produces:
-`mb_recent`, `mb_full`, `otx`, `yaraify_rules`, `urlhaus_clamav`,
-`urlhaus_urls`, `mb_batch_hourly` or `mb_batch_daily`.
+`/intel` returns `counts`, `sync_state` and `feed_files`. `/status` also reports
+`components.intel` (`true` when the cache is available) and the ML state. A `503`
+on `/intel` means the intel cache is unavailable — that is a database problem,
+not a hub problem.
 
-> **Note.** `--only` filters the *result dictionary* after the sync pass has
-> already run, so it does not save the work of the other feeds. It is a
-> reporting filter, not a selector.
+> **A server with no intel at all still works.** Heuristics and YARA still flag
+> webshells, and scanning never depends on the hub being reachable. Stale intel
+> is a warning (`PILLAR_HUB_MAX_STALE_HOURS`), never a failure.
+
+### `--only`
+
+`--only` filters the *result dictionary* after the sync pass has run, so it does
+not save the work. There is one source, so there is only one job name:
+
+```bash
+/opt/pillar/venv/bin/pillar intel sync --only hub
+```
 
 ---
 
@@ -516,6 +605,10 @@ per-action outcome. In `detect-only` the only action is `log`:
 
 Nothing is moved. `detect-only` never produces a quarantine action at all — the
 policy engine returns `[log]` for every verdict in that mode.
+
+Detection does not depend on intel: heuristics and YARA still flag a webshell on
+a server whose hub sync has never succeeded. What a working hub adds is the hash
+and IOC data, the WAF rule pack and the ML model.
 
 When you are ready to remediate, either flip the server default or override for
 one run:
@@ -897,12 +990,12 @@ Run these in order. Each row gives the command and the expected result.
 | 5 | `curl -s http://127.0.0.1:8410/health` | `{"status":"ok","version":"0.1.0",...}` |
 | 6 | `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8410/status` | `401` (no token) |
 | 7 | `curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/status` | `200` with `mode`, `components`, `findings`, `intel`, `ml` |
-| 8 | `/opt/pillar/venv/bin/pillar intel status` | non-empty `counts` and `sync_state` |
-| 9 | `ls -1 /var/lib/pillar/yara-rules/*.yar \| wc -l` | > 0 |
+| 8 | `/opt/pillar/venv/bin/pillar intel status` | `"hub_configured": true`, non-empty `counts` and a recent `hub` entry in `sync_state` |
+| 9 | `ls -1 /var/lib/pillar/yara-rules/*.yar \| wc -l` | > 0, and equal to the snapshot's rule count |
 | 10 | `/opt/pillar/venv/bin/pillar waf ml status` | JSON with `enabled`, `thresholds`, `supervised`, `baselines` |
 | 11 | `/opt/pillar/venv/bin/pillar waf inspect --rules-dir /usr/local/src/Pillar/waf/rules --value "1' UNION SELECT password FROM users--"` | `verdict: BLOCK` with a `rule:PILLAR-SQLI-UNION` signal |
 | 12 | `/opt/pillar/venv/bin/pillar quarantine list` | `No quarantined files.` (or a list) |
-| 13 | `stat -c '%a %U:%G' /etc/pillar/pillar.env` | `600 root:pillar` |
+| 13 | `stat -c '%a %U:%G' /etc/pillar/pillar.env` | `640 root:pillar` |
 | 14 | `stat -c '%a' /var/lib/pillar/quarantine` | `700` |
 | 15 | `journalctl -u 'pillar-*' --since today --no-pager \| grep -i error` | no unhandled tracebacks |
 | 16 | `php /usr/local/src/Pillar/waf/php-sensor/test-sensor.php` | 33/33 pass |
@@ -987,22 +1080,24 @@ These are real, reproduced problems. Each one is expanded in
 
 | Gotcha | Symptom | Where |
 |---|---|---|
-| `php_admin_value[<unknown>]` in an FPM pool | Worker dies, Apache returns **404**, not 500 | [§8.3](#83-the-fpm-pool-gotcha-read-this) |
+| `php_admin_value[<unknown>]` in an FPM pool | Worker dies, Apache returns **404**, not 500 | [§8.3](#83-the-fpm-pool-gotcha--read-this) |
 | `curl 127.0.0.1` with a `Host:` header | 404 on cPanel; use the server's real IP | [§12](#testing-through-apache) |
 | cPanel password policy | Rejects a password containing the username | [troubleshooting](troubleshooting.md#12-cpanel-rejects-a-password-that-contains-the-username) |
-| MalwareBazaar export auth | The key goes **in the URL path**, not a header | [troubleshooting](troubleshooting.md#2-pillar-intel-sync-returns-401) |
-| YARAify `/download/` URL | Serves HTML; the real bundle is `/yarahub/yaraify-rules.zip` | [troubleshooting](troubleshooting.md#34-yara-rules-never-appear) |
-| URLhaus `/downloads/*` | Returns 410; moved to `urlhaus-api.abuse.ch/v2/files/exports/<key>/...` | [troubleshooting](troubleshooting.md#2-pillar-intel-sync-returns-401) |
+| `/etc/pillar/pillar.env` left at `0600` | The watcher and API die with `PermissionError: /etc/pillar/pillar.env`; it must be `0640 root:pillar` | [§3](#3-configure-etcpillarpillarenv) |
+| `PILLAR_HUB_URL` without `PILLAR_HUB_PUBKEYS` | The sync refuses to fetch at all: nothing could verify the snapshot | [§6](#6-first-intel-sync-and-how-to-verify-it) |
+| `PILLAR_HUB_URL` at the hub's repository root | `channel pointer returned HTTP 404`: the client asks for `<url>/channels/stable.json` | [troubleshooting](troubleshooting.md#24-channel-pointer-returned-http-404) |
+| The wrong key is pinned, or the hub rotated it | `manifest signature does not match any pinned public key`; pin both keys while rotating | [troubleshooting](troubleshooting.md#25-manifest-signature-does-not-match-any-pinned-public-key) |
 
-The feed URLs the code actually uses:
+The client only ever asks the hub for the channel pointer and the snapshot parts
+it names:
 
-| Feed | URL |
+| Request | Path |
 |---|---|
-| MalwareBazaar recent | `https://mb-api.abuse.ch/v2/files/exports/<key>/recent.csv` |
-| MalwareBazaar full | `https://mb-api.abuse.ch/v2/files/exports/<key>/full.csv` |
-| MalwareBazaar single-hash query | `https://mb-api.abuse.ch/api/v1/` with an `Auth-Key` **header** |
-| YARAify rule pack | `https://yaraify.abuse.ch/yarahub/yaraify-rules.zip` |
-| URLhaus ClamAV DB | `https://urlhaus-api.abuse.ch/v2/files/exports/<key>/clamav/urlhaus.ndb` |
-| URLhaus URL list | `https://urlhaus-api.abuse.ch/v2/files/exports/<key>/text/urls.txt` |
-| MalwareBazaar batches | `https://datalake.abuse.ch/malware-bazaar/hourly/` and `/daily/` |
-| OTX | `https://otx.alienvault.com/api/v1` with an `X-OTX-API-KEY` header |
+| Channel pointer | `<PILLAR_HUB_URL>/channels/<stable\|canary>.json` |
+| Manifest and signature | `<PILLAR_HUB_URL>/snapshots/<snapshot>/manifest.json` and `manifest.sig` |
+| Snapshot parts | `<PILLAR_HUB_URL>/snapshots/<snapshot>/<file>` as the manifest names them |
+
+The channel pointer is what tells the client which snapshot is current; it is
+written last by the hub, so a client never sees a pointer to a half-written
+snapshot. If your hub publishes under a subdirectory, that subdirectory is what
+`PILLAR_HUB_URL` must name.

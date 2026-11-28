@@ -19,7 +19,7 @@ What an attacker would want, in rough order of value.
 | Asset | Where it lives | Why it matters |
 |---|---|---|
 | **API token** | `/etc/pillar/pillar.env`, `/etc/pillar/whm.conf`, `/etc/pillar/user.conf`, `/etc/pillar/hooks.conf`, the FPM pool env | Full control of the agent: scan any allowed path, restore quarantined malware, change WAF policy |
-| **Intel API keys** | `/etc/pillar/pillar.env` | abuse.ch and OTX quota; a leaked key is a billing and reputation problem |
+| **Hub bearer token** (optional) | `/etc/pillar/pillar.env` | Read access to a private hub's snapshot channel; not needed for a public hub |
 | **Quarantine vault** | `/var/lib/pillar/quarantine` | Contains live malware. Readable = a sample to copy; writable = a way to plant one |
 | **Findings DB** | `/var/lib/pillar/pillar.db` | Full inventory of what was found and where — a map of the server's weak points |
 | **ML models** | `/var/lib/pillar/ml/supervised.json`, `/var/lib/pillar/ml/baselines/*.json` | Writable = an attacker can teach the WAF that their payload is normal |
@@ -236,9 +236,9 @@ config, or an error message.
 |---|---|
 | `.env` is gitignored | `.gitignore` line 2 |
 | `.env.example` holds empty placeholders only | `.env.example` |
-| `/etc/pillar/pillar.env` is `0600 root:pillar` | `deploy/install.sh` re-asserts it on every run |
+| `/etc/pillar/pillar.env` is `0640 root:pillar` | `deploy/install.sh` re-asserts it on every run. Group-readable because the watcher and API run as `pillar` and must read it |
 | `/etc/pillar/whm.conf`, `user.conf`, `hooks.conf` are `0600` | Each installer creates them `0600` and re-asserts on upgrade |
-| Secrets are `SecretStr` | `malwarebazaar_auth_key`, `otx_api_key`, `api_token` |
+| Secrets are `SecretStr` | `api_token`, `hub_token`. There are no feed credentials on a client: the hub owns those |
 | `redact()` for display | `pillar/config.py` — `value[:4]…<redacted>` |
 | Log filter strips secrets | `SecretRedactingFilter` replaces the literal key/token and any `auth-key=`, `api-key=`, `token=` pattern |
 | Plugins redact too | `Pillar.pm::redact`, `PillarUser.pm::redact`, `PillarHooks::redact` |

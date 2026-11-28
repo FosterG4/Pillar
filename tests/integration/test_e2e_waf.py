@@ -15,7 +15,7 @@ the agent's real endpoints and database.
 from __future__ import annotations
 
 import pytest
-from mock_feed_server import EICAR_SHA256
+from mock_hub_server import EICAR_SHA256
 
 SQLI = "1' UNION SELECT username, password FROM users-- -"
 XSS = "<script>alert(document.cookie)</script>"
@@ -229,7 +229,12 @@ class TestUploadChecking:
         assert body["degraded"] is False
         verdict = body["verdicts"][0]
         assert verdict["verdict"] == "malicious"
-        assert verdict["source"] == "malwarebazaar"
+        # The source is whatever feed the hub attributes the hash to, and it must
+        # be a real name rather than the label "hub": provenance is preserved so
+        # the per-source numbers on the Threat intel page stay truthful. The mock
+        # hub publishes it under "mock"; production hubs name the upstream feed.
+        assert verdict["source"], verdict
+        assert verdict["source"] != "hub", "provenance must not be relabelled 'hub'"
 
     def test_an_unknown_hash_is_not_malicious(self, agent):
         body = agent.post("/waf/upload-check", json={"hashes": ["0" * 64]}).json()

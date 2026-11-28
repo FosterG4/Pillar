@@ -1,6 +1,6 @@
 """Intel cache: SQLite-backed store of threat intel indicators.
 
-Stores hashes (MalwareBazaar) and IOCs (OTX) with source metadata and first/last
+Stores hashes, IOCs, domains and URLs with source metadata and first/last
 seen timestamps. Provides fast exact-set lookups for the scanner.
 """
 
@@ -15,7 +15,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS indicators (
     value TEXT NOT NULL,
     itype TEXT NOT NULL,          -- sha256 | sha1 | md5 | ipv4 | domain | hostname | url
-    source TEXT NOT NULL,         -- malwarebazaar | otx
+    source TEXT NOT NULL,         -- the feed that published it, e.g. malwarebazaar
     source_ref TEXT,              -- pulse id / sample id
     first_seen INTEGER NOT NULL,
     last_seen INTEGER NOT NULL,
@@ -144,6 +144,29 @@ class IntelCache:
             "SELECT value, itype FROM indicators WHERE source = ?", (source,)
         ).fetchall()
         return {(str(value), str(itype)) for value, itype in rows}
+
+    def purge_feeds(self, feeds: list[str]) -> int:
+        """Delete ``sync_state`` and ``feed_files`` rows for the given feeds.
+
+        This is the legacy-migration hook. A server upgraded from the old
+        standalone feed keeps ``sync_state`` rows for feeds that no longer
+        exist (``mb_recent``, ``otx``, ``yaraify_rules``, ...). They are never
+        updated again, so ``/status`` and the WHM Threat intel page would show
+        a feed that stopped syncing months ago and look permanently broken.
+        Returns the number of rows removed.
+        """
+        if not feeds:
+            return 0
+        before = self._conn.total_changes
+        placeholders = ",".join("?" for _ in feeds)
+        self._conn.execute(
+            f"DELETE FROM sync_state WHERE feed IN ({placeholders})", tuple(feeds)
+        )
+        self._conn.execute(
+            f"DELETE FROM feed_files WHERE feed IN ({placeholders})", tuple(feeds)
+        )
+        self._conn.commit()
+        return self._conn.total_changes - before
 
     def delete_values_for_source(self, source: str, values: list[tuple[str, str]]) -> int:
         """Delete specific ``(value, itype)`` pairs belonging to *source*."""

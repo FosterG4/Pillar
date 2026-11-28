@@ -1,25 +1,33 @@
-# Mock abuse.ch feed server for the integration stack.
+# Mock Pillar Hub for the integration stack.
 #
-# Serves the canned feeds over plain HTTP on 9000 and over TLS on 443, because
-# the agent's intel clients hard-code https:// URLs. The throwaway CA is
-# generated at startup into the shared `certs` volume.
+# Serves a genuinely signed snapshot on plain HTTP so the agent exercises the
+# same verification path production does: fetch the channel pointer, verify the
+# ed25519 signature against the pinned key, check every part's SHA-256, stage and
+# swap.
+#
+# This replaced a mock abuse.ch feed server. Feeding the client raw upstream
+# files is no longer possible (there is no standalone mode), and the old mock
+# could never produce a manifest or a signature — so it could not have caught a
+# signature or contract bug even in principle.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssl \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 
-COPY tests/integration/mock_feed_server.py /app/mock_feed_server.py
+# The mock builds real manifests/signatures with the shared bundle library and
+# the shipped WAF rule pack, so it needs those from the source tree.
+COPY pillar_common /app/pillar_common
+COPY waf/rules /app/waf/rules
+COPY tests/integration/mock_hub_server.py /app/mock_hub_server.py
 COPY tests/integration/fixtures/mock_feeds /app/fixtures/mock_feeds
-COPY tests/integration/docker/feeds-entrypoint.sh /usr/local/bin/feeds-entrypoint.sh
 
-RUN chmod 0755 /usr/local/bin/feeds-entrypoint.sh
+RUN pip install --no-cache-dir "cryptography>=42" "zstandard>=0.22"
 
-EXPOSE 9000 443
+EXPOSE 9000
 
-ENTRYPOINT ["/usr/local/bin/feeds-entrypoint.sh"]
+HEALTHCHECK --interval=3s --timeout=3s --retries=40 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=2)"
+
+CMD ["python", "/app/mock_hub_server.py", "--port", "9000", "--host", "0.0.0.0"]

@@ -1,5 +1,0 @@
-# Pillar integration mock feed — URLhaus plain-text URL list.
-# RFC 5737 / RFC 2606 documentation addresses only; nothing is routable.
-http://198.51.100.7/payload/mock-dropper.exe
-http://203.0.113.42/gate.php
-https://malware.example.invalid/panel/login.php

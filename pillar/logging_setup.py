@@ -14,14 +14,23 @@ _SECRET_PATTERNS = [
 
 
 class SecretRedactingFilter(logging.Filter):
+    """Redact every secret this process holds from every log record.
+
+    The list must track ``Settings``: a secret that is missing from here leaks
+    into logs, and a secret *removed* from ``Settings`` but still read here
+    raises ``AttributeError`` at start-up. Both have happened. Today the server
+    holds exactly two secrets — the API bearer token (presented by the cPanel
+    plugins) and the optional hub bearer token. Feed credentials live on the
+    hub, never here.
+    """
+
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self._secrets = [
             s
             for s in (
-                settings.malwarebazaar_auth_key.get_secret_value(),
-                settings.otx_api_key.get_secret_value(),
                 settings.api_token.get_secret_value(),
+                settings.hub_token.get_secret_value(),
             )
             if s
         ]
@@ -39,13 +48,28 @@ class SecretRedactingFilter(logging.Filter):
 
 
 def setup_logging(settings: Settings, level: int = logging.INFO) -> None:
-    handler = logging.StreamHandler(sys.stderr)
-    handler.addFilter(SecretRedactingFilter(settings))
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        handlers=[handler],
-    )
+    """Install the redacting handler on the root logger.
+
+    ``logging.basicConfig`` is a **no-op when the root logger already has a
+    handler**, which is exactly the case in a process that embedded the agent
+    (or under pytest). Relying on it silently skipped secret redaction, so the
+    filter is attached here unconditionally: a secret must never reach a log
+    line just because something configured logging first.
+    """
+    redacting = SecretRedactingFilter(settings)
+    root = logging.getLogger()
+    root.setLevel(level)
+    for handler in root.handlers:
+        # Attach to existing handlers too: they are the ones that will emit.
+        if not any(isinstance(f, SecretRedactingFilter) for f in handler.filters):
+            handler.addFilter(redacting)
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        )
+        handler.addFilter(redacting)
+        root.addHandler(handler)
 
 
 def get_logger(name: str) -> logging.Logger:

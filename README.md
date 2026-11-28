@@ -1,9 +1,16 @@
 # Pillar
 
 Antimalware and WAF platform for cPanel hosting servers. Detects and remediates
-website malware using free crowd-sourced threat intelligence (MalwareBazaar,
-AlienVault OTX, YARAify, URLhaus) plus YARA rules, behaviour heuristics and two
-machine-learning models, with in-process PHP request blocking.
+website malware using threat intelligence delivered from a **Pillar Hub**, plus
+YARA rules, behaviour heuristics and two machine-learning models, with in-process
+PHP request blocking.
+
+Pillar is the **client**: it scans files, watches web roots, blocks attacks and
+quarantines what it finds. It does not collect threat data — a separate hub
+server owns that, and publishes signed snapshots this agent verifies and installs.
+That split means a cPanel server holds **no feed API keys** and makes no upstream
+call to abuse.ch or anywhere else. See [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) for
+the full picture and [docs/hub.md](docs/hub.md) for the client procedure.
 
 > **Status: detect-only is usable; active mode is not production-ready yet.**
 >
@@ -12,7 +19,7 @@ machine-learning models, with in-process PHP request blocking.
 > mode on customer sites". Read [Known limitations](#known-limitations) before
 > enabling remediation.
 >
-> **Gate**: 1061 tests collected (956 unit + 105 Docker integration); 1044 passed,
+> **Gate**: 1049 tests collected (941 unit + 108 Docker integration); 1032 passed,
 > 17 skipped. ruff clean, mypy clean (44 files). Deploy suite 133/133, WHM 24/24,
 > user-plugin 54/54, PHP sensor 37/37, phpt 11/11.
 >
@@ -63,8 +70,8 @@ does not by itself mean production-hardened — see
 
 | Component | Path | Status |
 |---|---|---|
-| Intel sync (MalwareBazaar + OTX) | `pillar/intel/` | ✅ working |
-| Intel sync (YARAify + URLhaus + MB batches) | `pillar/intel/` | ✅ working |
+| Intel sync (signed snapshots from a Pillar Hub) | `pillar/intel/hub.py` | ✅ working — proven against a real published hub |
+| Intel scheduler (one source) | `pillar/intel/scheduler.py` | ✅ working |
 | Scanner (hash + YARA + heuristics) | `pillar/scanner/` | ✅ working |
 | Real-time watcher | `pillar/scanner/watcher.py` | ✅ working |
 | Quarantine vault | `pillar/remediation/` | ✅ working |
@@ -134,14 +141,22 @@ For a production cPanel server see [docs/install.md](docs/install.md).
 
 ## Configure
 
-Copy `.env.example` to `.env` and set:
+Pillar needs a Pillar Hub to get threat data. Copy `.env.example` to `.env` and
+set:
 
-- `PILLAR_MALWAREBAZAAR_AUTH_KEY` — free key from https://auth.abuse.ch/
-- `PILLAR_OTX_API_KEY` — free key from https://otx.alienvault.com/
+- `PILLAR_HUB_URL` — the hub's published web root, e.g.
+  `https://hub.example.net/pillar/`
+- `PILLAR_HUB_PUBKEYS` — the hub's base64 ed25519 **public** key (printed by
+  `pillar-hub keygen` on the hub). Comma-separate several to rotate keys.
 - `PILLAR_API_TOKEN` — generate with `pillar token create`
 
-Keys are secrets: they are never logged (automatic redaction) and `.env` is
-gitignored.
+There are no feed API keys to set. The hub owns those; a cPanel server holds
+none. `pillar intel sync` exits non-zero and names the missing setting if either
+hub variable is absent — it does not silently sync nothing.
+
+The two secrets this process holds (`PILLAR_API_TOKEN`, and an optional
+`PILLAR_HUB_TOKEN` for a private hub) are never logged: a redaction filter
+replaces them in every log record, and `.env` is gitignored.
 
 ## Usage
 
@@ -271,26 +286,41 @@ and tmpfiles configs. Idempotent — re-running never clobbers
 
 RPM spec at `deploy/rpm/pillar.spec`, Debian packaging at `deploy/deb/`.
 
-## Threat intel feeds
+## Threat intel
 
-| Feed | Key needed | Cadence | What it gives you |
-|---|---|---|---|
-| MalwareBazaar `recent.csv` | abuse.ch Auth-Key | ≥ 5 min | SHA-256/SHA-1/MD5 of the last 48 h |
-| MalwareBazaar `full.csv` | abuse.ch Auth-Key | ≥ 1 h | Full hash dump |
-| AlienVault OTX pulses | OTX API key | ≥ 10 min | Hashes, IPs, domains, URLs |
-| **YARAify / YARAhub** | none | ≥ 5 min | ~2000 public YARA rules (TLP:WHITE only) |
-| **URLhaus ClamAV DB** | abuse.ch Auth-Key | ≥ 5 min | Active malware-distribution signatures |
-| **URLhaus URL list** | abuse.ch Auth-Key | ≥ 5 min | One malware URL per line (IOC list) |
-| **MalwareBazaar batches** | none | hourly / daily | Fresh samples, hashed then discarded |
+There is one source: a **Pillar Hub**. The hub collects from upstream feeds,
+curates the data, runs a QA gate against a benign corpus, signs the result with
+an ed25519 key kept offline, and publishes it as an immutable snapshot. Every
+Pillar server verifies the signature and hashes, then installs it.
 
-The YARAify pack is written to `<state_dir>/yara-rules/` and compiled by the
-scanner at startup. The built-in PHP/webshell rules are **always** merged in —
-the public pack is Windows-PE malware and would otherwise replace the rules
-that matter most on a hosting server. A malformed or unreadable rule file is
-skipped (bisected out) rather than disabling YARA entirely.
+A snapshot carries hashes (SHA-256/1/MD5), IOCs, public YARA rules, WAF rules and
+a seed supervised ML model. Because the hub — not each server — does the
+collecting:
 
-MalwareBazaar batches are **hash-only**: samples are streamed through SHA-256
-and discarded, never written to disk or unpacked.
+- a cPanel server needs **no feed API keys** and makes **no upstream calls**;
+- every server sees the same indicators, so two servers cannot disagree about a
+  file;
+- **withdrawals propagate.** A hash that turns out to be a false positive is
+  removed by the next snapshot instead of being flagged on each server until its
+  own cache expires.
+
+Upstream collection, the benign-corpus QA gate, the YARA denylist and signing are
+the hub's job and documented in its repo. See [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md)
+for the ownership split and [docs/hub.md](docs/hub.md) for the client settings,
+the failure messages and the upgrade procedure.
+
+Two client-side behaviours worth knowing:
+
+- After a successful sync the YARA rules directory contains **exactly** the
+  snapshot's rules; it is replaced atomically, not appended to. A rule the hub
+  withdraws actually stops running.
+- The built-in PHP/webshell rules are **always** merged in. A hub's public rule
+  pack is largely Windows-PE malware and must never displace the rules that
+  matter most on a hosting server. A malformed rule file is skipped rather than
+  disabling YARA entirely.
+
+A hub outage, a rejected snapshot or an expired manifest never stops scanning:
+the last good snapshot keeps working and health reports "stale".
 
 ## Testing
 
@@ -322,16 +352,25 @@ sh deploy/tests/test_deploy.sh
 
 ## Legal / fair use
 
-abuse.ch data (MalwareBazaar, URLhaus, YARAify) is free under the
-[Fair Use Principles](https://abuse.ch/terms-of-use/#principles):
-not-for-profit use within query/export limits; commercial use of MalwareBazaar,
-URLhaus and ThreatFox may require a Spamhaus subscription; **abuse.ch data must
-not be used for AI training without written consent**. Fetch intervals are
-enforced client-side (recent ≥ 5 min, full ≥ 1 h, YARAify ≥ 5 min).
+The upstream feeds that supply this data are governed by their own terms, and
+**the hub is the only component that touches them** — a Pillar client fetches
+nothing but its own hub's published snapshots. Compliance therefore concentrates
+in one place, which is the point:
 
-Pillar's ML never trains on abuse.ch data: the seed model uses an embedded
-hand-written corpus, and per-site baselines learn only from that site's own
-traffic. See
+- abuse.ch data (MalwareBazaar, URLhaus, YARAify) is free under the
+  [Fair Use Principles](https://abuse.ch/terms-of-use/#principles):
+  not-for-profit use within query/export limits; commercial use of MalwareBazaar,
+  URLhaus and ThreatFox may require a Spamhaus subscription.
+- **abuse.ch data must not be used for AI training without written consent.**
+- Fetch intervals belong to the hub (it is the one making the requests), not to
+  individual servers.
+- Redistributing this data to servers the operator does not run may count as
+  redistribution under those terms. If third parties pull from your hub, read the
+  hub's legal checklist before you publish to them.
+
+Pillar's ML never trains on abuse.ch data: the seed model (built by the hub) uses
+an embedded hand-written corpus, and per-site baselines learn only from that
+site's own traffic. See
 [docs/how-it-works.md § 3.5.1](docs/how-it-works.md#351-using-abusech-data-for-ai-training--the-consent-requirement)
 for what is permitted and how to request consent.
 

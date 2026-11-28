@@ -84,9 +84,9 @@ case "$1" in
             if [ -x "$PREFIX/venv/bin/pip" ] && [ -d /usr/share/pillar/src ]; then
                 (
                     cd /usr/share/pillar/src 2>/dev/null &&
-                    "$PREFIX/venv/bin/pip" install --quiet --upgrade '.[api,yara,hub]'
+                    "$PREFIX/venv/bin/pip" install --quiet --upgrade '.[api,yara]'
                 ) >/dev/null 2>&1 || \
-                    echo "pillar: warning: pip install failed; run: cd /usr/share/pillar/src && $PREFIX/venv/bin/pip install '.[api,yara,hub]'" >&2
+                    echo "pillar: warning: pip install failed; run: cd /usr/share/pillar/src && $PREFIX/venv/bin/pip install '.[api,yara]'" >&2
             fi
         fi
 

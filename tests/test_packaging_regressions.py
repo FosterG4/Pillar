@@ -182,17 +182,37 @@ def test_postinst_uses_cd_and_dot_extras() -> None:
             if not line.lstrip().startswith("#")
         ]
         for line in commands:
-            without_good = line.replace("'.[api,yara,hub]'", "")
+            without_good = line.replace("'.[api,yara]'", "")
             assert "[api,yara]" not in without_good, (
                 f"{path.name} still appends extras to a bare path: {line.strip()}"
             )
-        assert "'.[api,yara,hub]'" in text, f"{path.name} must cd in and use .[extras]"
+        assert "'.[api,yara]'" in text, f"{path.name} must cd in and use .[extras]"
 
 
-def test_both_packages_install_the_hub_extra() -> None:
-    """cryptography and zstandard are needed to import pillar_common."""
+def test_the_hub_extra_is_gone() -> None:
+    """``cryptography`` and ``zstandard`` are hard dependencies now.
+
+    They were an optional ``hub`` extra, and ``deploy/install.sh`` installed
+    ``[api,yara]`` without it — so that install path synced nothing and logged
+    "hub mode needs the 'hub' extra". Verifying a snapshot is the only way to
+    get intel, so they cannot be optional; a stale ``[...,hub]`` in the
+    packaging would also hide the mistake, because pip only warns about an
+    unknown extra.
+    """
+    pyproject = _read(REPO / "pyproject.toml")
+    assert 'hub = [' not in pyproject, "the hub extra must be deleted"
+    for dependency in ("cryptography>=42", "zstandard>=0.22"):
+        # Inside the mandatory [project].dependencies block.
+        head = pyproject.split("[project.optional-dependencies]", 1)[0]
+        assert dependency in head, f"{dependency} must be a hard dependency"
     for path in (POSTINST, SPEC):
-        assert "hub" in _read(path), f"{path.name} must install the hub extra"
+        text = _read(path)
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            assert "[api,yara,hub]" not in line, (
+                f"{path.name} still requests the removed hub extra: {line.strip()}"
+            )
 
 
 # ---------------------------------------------------------------------------

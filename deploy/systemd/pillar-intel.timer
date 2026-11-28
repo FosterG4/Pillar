@@ -4,10 +4,10 @@ Documentation=https://github.com/FosterG4/Pillar
 PartOf=pillar.target
 
 [Timer]
-# First pass shortly after boot, then every 15 minutes. The scheduler inside
-# `pillar intel sync` additionally honours each feed's own minimum interval
-# (PILLAR_MB_RECENT_INTERVAL_MINUTES, PILLAR_OTX_INTERVAL_MINUTES, ...), so a
-# 15-minute tick never exceeds the abuse.ch fetch limits.
+# First pass shortly after boot, then every 15 minutes. The client polls the hub
+# with an ETag, so an unchanged channel costs one conditional request and no
+# download; the effective minimum interval is PILLAR_HUB_INTERVAL_MINUTES. The
+# hub, not this timer, is what respects the upstream abuse.ch fetch limits.
 OnBootSec=5min
 OnUnitActiveSec=15min
 RandomizedDelaySec=60

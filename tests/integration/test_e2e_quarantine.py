@@ -15,7 +15,7 @@ import json
 
 import pytest
 from conftest import QUARANTINE_DIR
-from mock_feed_server import EICAR_SHA256
+from mock_hub_server import EICAR_SHA256
 
 #: A webshell that the cleaner CAN repair in place. Kept so the suite can prove
 #: the difference: a cleanable file is cleaned, not quarantined.

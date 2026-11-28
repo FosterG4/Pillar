@@ -370,14 +370,26 @@ if [ -f "$ENV_EX" ]; then
         pass "pillar.env.example has no 32+ hex strings"
     fi
 
-    # Every secret-bearing key must be present but empty.
-    for key in PILLAR_MALWAREBAZAAR_AUTH_KEY PILLAR_OTX_API_KEY PILLAR_API_TOKEN; do
+    # Every secret-bearing key must be present but empty. There are no feed
+    # credentials any more: the hub owns those. A server holds only the API
+    # token and, optionally, the hub bearer token.
+    for key in PILLAR_HUB_URL PILLAR_HUB_PUBKEYS PILLAR_HUB_TOKEN PILLAR_API_TOKEN; do
         if grep -q "^$key=\$" "$ENV_EX"; then
             pass "$key is an empty placeholder"
         elif grep -q "^$key=" "$ENV_EX"; then
-            fail "$key has a non-empty value"
+            fail "$key has a non-empty value in the example"
         else
             fail "$key is missing"
+        fi
+    done
+
+    # The removed standalone settings must not reappear.
+    for key in PILLAR_MALWAREBAZAAR_AUTH_KEY PILLAR_OTX_API_KEY PILLAR_INTEL_SOURCE \
+               PILLAR_YARAIFY_ENABLED PILLAR_URLHAUS_ENABLED PILLAR_MB_BATCHES_ENABLED; do
+        if grep -q "^$key=" "$ENV_EX"; then
+            fail "$key is a removed standalone setting but still in the example"
+        else
+            pass "$key removed"
         fi
     done
 
@@ -392,11 +404,11 @@ if [ -f "$ENV_EX" ]; then
         fi
     done
 
-    # Pointers to the key portals.
-    if grep -q 'auth.abuse.ch' "$ENV_EX" && grep -q 'otx.alienvault.com' "$ENV_EX"; then
-        pass "env example links both key portals"
+    # The example must say where intel comes from, now that there is one source.
+    if grep -qi 'Pillar Hub' "$ENV_EX"; then
+        pass "env example explains the hub as the intel source"
     else
-        fail "env example missing key portal links"
+        fail "env example does not mention the Pillar Hub"
     fi
 else
     fail "config/pillar.env.example missing"

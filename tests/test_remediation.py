@@ -18,10 +18,31 @@ class TestSecrets:
         assert "abcdefghijklmnop" not in redact("abcdefghijklmnop")
 
     def test_settings_hide_secrets(self):
-        s = Settings(malwarebazaar_auth_key="secret-value-123", _env_file=None)  # type: ignore[call-arg]
-        assert "secret-value-123" not in str(s)
-        assert "secret-value-123" not in repr(s)
-        assert s.malwarebazaar_auth_key.get_secret_value() == "secret-value-123"
+        # The two secrets a server still holds: the API token the cPanel
+        # plugins present, and the optional hub bearer token.
+        s = Settings(
+            api_token="test-token-not-a-real-credential-0000",
+            hub_token="test-token-not-a-real-credential-1111",
+            _env_file=None,  # type: ignore[call-arg]
+        )
+        rendered = str(s) + repr(s)
+        assert "test-token-not-a-real-credential-0000" not in rendered
+        assert "test-token-not-a-real-credential-1111" not in rendered
+        assert s.api_token.get_secret_value() == "test-token-not-a-real-credential-0000"
+        assert s.hub_token.get_secret_value() == "test-token-not-a-real-credential-1111"
+
+    def test_the_removed_feed_credentials_are_gone(self):
+        """A standalone-era server must not be able to configure feed keys."""
+        s = Settings(_env_file=None)  # type: ignore[call-arg]
+        for removed in (
+            "malwarebazaar_auth_key",
+            "otx_api_key",
+            "intel_source",
+            "yaraify_enabled",
+            "urlhaus_enabled",
+            "mb_batches_enabled",
+        ):
+            assert not hasattr(s, removed), f"{removed} still exists on Settings"
 
 
 class TestQuarantineVault:

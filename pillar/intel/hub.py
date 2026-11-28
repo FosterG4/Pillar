@@ -27,9 +27,9 @@ take a site down because a download failed), and never let an exception escape
 :meth:`HubClient.sync` — ``IntelScheduler.sync_once`` catches them, but a
 half-applied snapshot is worse than a clean failure.
 
-This module is only constructed when ``PILLAR_INTEL_SOURCE=hub``, so standalone
-installs keep working with no new dependency. ``cryptography`` and
-``zstandard`` are imported lazily for the same reason.
+This is the **only** way intel reaches a server: there is no standalone feed
+mode, and ``cryptography``/``zstandard`` are hard dependencies because nothing
+can be verified or unpacked without them. See ``docs/ECOSYSTEM.md``.
 """
 
 from __future__ import annotations
@@ -45,6 +45,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import zstandard
 
 from pillar import __version__
 from pillar.logging_setup import get_logger
@@ -69,6 +71,20 @@ MAX_ARCHIVE_MEMBERS = 50_000
 
 #: Don't re-download more often than this, whatever the caller asks for.
 MIN_INTERVAL_FLOOR = 60
+
+#: ``sync_state`` / ``feed_files`` names written by the removed standalone feed
+#: clients. A server upgraded from that era still carries rows for them; they
+#: are never updated again, so they are purged after the first good sync.
+LEGACY_FEED_NAMES = (
+    "mb_recent",
+    "mb_full",
+    "otx",
+    "yaraify_rules",
+    "urlhaus_urls",
+    "urlhaus_clamav",
+    "mb_batch_hourly",
+    "mb_batch_daily",
+)
 
 
 class HubError(Exception):
@@ -355,6 +371,12 @@ class HubClient:
             etag_path.parent.mkdir(parents=True, exist_ok=True)
             etag_path.write_text(etag_new, encoding="utf-8")
         self._cache.mark_synced("hub", written)
+
+        # 8. Legacy migration. Runs ONLY here: the snapshot is verified, active
+        #    and already serving. Deleting standalone-era state any earlier
+        #    could leave a server with no rules at all.
+        self._migrate_from_standalone()
+
         log.info(
             "hub: activated snapshot %s (version %s, %d indicators); previous=%s",
             snapshot_name,
@@ -363,6 +385,50 @@ class HubClient:
             previous.name if previous else "none",
         )
         return written
+
+    def _migrate_from_standalone(self) -> None:
+        """Remove leftover standalone-era state after the first good sync.
+
+        A server upgraded from the old feed mode still carries artifacts that
+        nothing will ever update again:
+
+        * ``sync_state`` / ``feed_files`` rows for feeds that no longer exist,
+          which make ``/status`` and the WHM Threat intel page show feeds that
+          stopped months ago and look permanently broken;
+        * a legacy feeds directory holding URLhaus lists.
+
+        Idempotent and logged: running it twice is a no-op. It never touches
+        the rules directory -- the atomic swap in
+        :meth:`_install_yara_atomically` already made that equal the snapshot,
+        which is what removes the old YARAify rules.
+
+        **It deliberately does not drop indicators by source.** A published
+        manifest's ``sources`` block maps *feed* names (``mb_recent``, ``otx``,
+        ``yaraify_rules``) to their last sync time; indicators carry *source*
+        names (``malwarebazaar``, ``urlhaus``, ``yaraify``). Those are different
+        namespaces, verified against a real published snapshot whose manifest
+        named only ``seeded`` while its indicators were attributed to
+        ``malwarebazaar``/``urlhaus``/``yaraify``. Deleting indicators whose
+        source does not appear in that block would therefore wipe every
+        client's verified intel on its first sync. Withdrawals are already
+        handled safely and precisely by :meth:`_withdraw_unmentioned`, which
+        compares value sets per source the manifest does name.
+        """
+        try:
+            removed = self._cache.purge_feeds(list(LEGACY_FEED_NAMES))
+            if removed:
+                log.info("hub: migration removed %d legacy feed record(s)", removed)
+        except Exception as exc:  # noqa: BLE001 - migration must not fail a sync
+            log.warning("hub: could not purge legacy feed records: %s", exc)
+
+        # The legacy feeds directory. Only removed once the snapshot is live.
+        legacy_dir = self._state_dir / "feeds"
+        try:
+            if legacy_dir.is_dir() and any(legacy_dir.iterdir()):
+                shutil.rmtree(legacy_dir, ignore_errors=True)
+                log.info("hub: migration removed the legacy feeds directory %s", legacy_dir)
+        except OSError as exc:
+            log.warning("hub: could not remove %s: %s", legacy_dir, exc)
 
     def _fetch_bytes(self, relative: str, *, timeout: float = 60.0) -> bytes:
         try:
@@ -552,9 +618,60 @@ class HubClient:
         rules_tar = snapshot / "yara-rules.tar.zst"
         if rules_tar.is_file():
             destination = self._state_dir / "yara-rules"
-            destination.mkdir(parents=True, exist_ok=True)
-            written = self._extract_yara(rules_tar, destination)
+            written = self._install_yara_atomically(rules_tar, destination)
             self._record_artifact("hub_yara_rules", rules_tar, items=written)
+
+    def _install_yara_atomically(self, archive: Path, destination: Path) -> int:
+        """Make ``destination`` equal exactly the snapshot's rule set.
+
+        Extracting in place was a real defect: the directory accumulated rules
+        forever. ``YaraEngine`` compiles every ``*.yar`` it finds, so
+            * a rule the hub withdrew (a false positive, a denylisted upstream
+              rule) kept running on every client until someone deleted it by
+              hand;
+            * a server upgraded from the old standalone feed still had thousands
+              of YARAify files in this directory, including exactly the broad
+              rules the hub's QA gate and denylist exist to keep out.
+
+        The fix is a staged extract plus a directory swap, so a reader never
+        sees a half-written or mixed directory:
+
+        1. extract into ``<destination>.staging-<pid>``;
+        2. rename the current directory to ``<destination>.previous``;
+        3. rename the staging directory into place;
+        4. delete the previous one.
+
+        On any failure the staging directory is removed and the existing rules
+        stay untouched, so a bad snapshot cannot disarm a working client.
+        """
+        destination = Path(destination)
+        staging = destination.with_name(f"{destination.name}.staging-{os.getpid()}")
+        previous = destination.with_name(f"{destination.name}.previous")
+        # A leftover from a crashed run must not change what we install.
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(previous, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+        try:
+            written = self._extract_yara(archive, staging)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+        try:
+            if destination.exists():
+                os.replace(destination, previous)
+            os.replace(staging, destination)
+        except OSError as exc:
+            # Put the working directory back before surfacing the failure.
+            if not destination.exists() and previous.exists():
+                os.replace(previous, destination)
+            shutil.rmtree(staging, ignore_errors=True)
+            raise HubError(f"could not install the YARA rule directory: {exc}") from exc
+        finally:
+            shutil.rmtree(previous, ignore_errors=True)
+
+        log.info("hub: YARA rules directory replaced (%d file(s))", written)
+        return written
 
     def _record_artifact(self, feed: str, path: Path, *, items: int = 0) -> None:
         """Record an installed artifact for the intel/feed-health reporting.
@@ -577,11 +694,6 @@ class HubClient:
 
     def _extract_yara(self, archive: Path, destination: Path) -> int:
         """Extract the YARA pack with the hostile-archive guards."""
-        try:
-            import zstandard
-        except ImportError as exc:  # pragma: no cover - optional extra
-            raise HubError("zstandard is required to read a hub YARA pack") from exc
-
         raw = zstandard.ZstdDecompressor().decompress(
             archive.read_bytes(), max_output_size=MAX_UNCOMPRESSED_BYTES
         )
@@ -659,10 +771,6 @@ class HubClient:
 
 
 def _read_zst_bytes(path: Path) -> bytes:
-    try:
-        import zstandard
-    except ImportError as exc:  # pragma: no cover - optional extra
-        raise HubError("zstandard is required to read hub snapshot parts") from exc
     return zstandard.ZstdDecompressor().decompress(
         path.read_bytes(), max_output_size=MAX_UNCOMPRESSED_BYTES
     )

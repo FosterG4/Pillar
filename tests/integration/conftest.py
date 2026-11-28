@@ -367,7 +367,7 @@ def stack() -> Stack:
         _wait_for_http(f"{running.shim_url}/__shim/health", label="agent shim")
         _wait_for_http(f"{running.php_url}/__health", label="php block-mode server")
         _wait_for_http(f"{running.php_monitor_url}/__health", label="php monitor-mode server")
-        _wait_for_http(f"{running.feeds_url}/health", label="mock feed server")
+        _wait_for_http(f"{running.feeds_url}/health", label="mock hub server")
 
         # Warm the detector so the sensor's 1s ML timeout is not spent on the
         # first model load.

@@ -1,102 +1,93 @@
-"""Intel sync scheduler: runs feed syncs on their configured cadences."""
+"""Intel sync scheduler: pulls signed snapshots from the Pillar Hub.
+
+There is exactly one threat-intel source. The hub owns collecting from
+abuse.ch/OTX/YARAify, curating the data, the QA gate and signing; a Pillar
+server only verifies and installs what the hub publishes. See
+``docs/ECOSYSTEM.md`` for the split and ``docs/hub.md`` for the client
+procedure.
+
+Two properties this module must preserve, because the rest of the product
+depends on them:
+
+* **Fail-open.** ``sync_once`` catches every exception per job and records
+  ``-1``. A hub that is down, slow, or serving a rejected snapshot must never
+  stop scanning, the WAF or quarantine — the last good snapshot keeps working.
+* **Fail-closed on unverified data.** ``require_hub()`` raises before any HTTP
+  happens when the URL or the pinned key is missing. A client with nothing to
+  verify against must not fetch at all.
+"""
 
 from __future__ import annotations
 
 import threading
 from functools import partial
+from typing import Any
 
 import httpx
 
 from pillar.config import Settings
 from pillar.intel.cache import IntelCache
 from pillar.intel.hub import HubClient
-from pillar.intel.malwarebazaar import MalwareBazaarClient
-from pillar.intel.mb_batches import MalwareBazaarBatchClient
-from pillar.intel.otx import OtxClient
-from pillar.intel.urlhaus import UrlhausClient
-from pillar.intel.yaraify import YaraifyClient
 from pillar.logging_setup import get_logger
 
 log = get_logger(__name__)
 
+#: The only feed name that will ever appear in ``sync_state`` now. Artifacts
+#: recorded per snapshot use the ``hub_*`` names from
+#: ``HubClient._apply_waf_and_ml``.
+HUB_FEED = "hub"
+
 
 class IntelScheduler:
+    """Sync threat intel from the Pillar hub. That is the only source."""
+
     def __init__(self, settings: Settings, cache: IntelCache) -> None:
         self.settings = settings
         self.cache = cache
-        http = httpx.Client(timeout=180, follow_redirects=True)
-        auth_key = settings.malwarebazaar_auth_key.get_secret_value()
-        otx_key = settings.otx_api_key.get_secret_value()
-
-        self.hub: HubClient | None = None
-        self.mb: MalwareBazaarClient | None = None
-        self.otx: OtxClient | None = None
-        self.yaraify: YaraifyClient | None = None
-        self.urlhaus: UrlhausClient | None = None
-        self.mb_batches: MalwareBazaarBatchClient | None = None
-
-        # Hub mode replaces the standalone feeds entirely: the hub already runs
-        # them and publishes the result, so polling abuse.ch from every client
-        # as well would double the rate-limit exposure and let the two views
-        # disagree. Missing settings disable it rather than half-enabling it.
-        if settings.intel_source == "hub":
-            self.hub = self._build_hub(settings, cache, http)
-            if self.hub is None:
-                log.warning(
-                    "PILLAR_INTEL_SOURCE=hub but the hub is not usable "
-                    "(need PILLAR_HUB_URL and PILLAR_HUB_PUBKEYS); no intel will sync"
-                )
-            self._stop = threading.Event()
-            return
-
-        # A missing credential disables only the feeds that need it; the
-        # keyless feeds (YARAify) must still sync.
-        if auth_key:
-            self.mb = MalwareBazaarClient(auth_key, cache, http)
-        else:
-            log.warning("MalwareBazaar auth key not set; hash feeds disabled")
-
-        if otx_key:
-            self.otx = OtxClient(otx_key, cache, http)
-        else:
-            log.warning("OTX API key not set; pulse sync disabled")
-
-        if settings.yaraify_enabled:
-            self.yaraify = YaraifyClient(cache, settings.resolved_yara_rules_dir, http)
-
-        if settings.urlhaus_enabled and auth_key:
-            self.urlhaus = UrlhausClient(auth_key, cache, settings.resolved_feeds_dir, http)
-
-        if settings.mb_batches_enabled:
-            self.mb_batches = MalwareBazaarBatchClient(cache, http)
-
         self._stop = threading.Event()
 
+        # Raises HubConfigError naming the missing setting. This is deliberate:
+        # the intel unit must fail loudly rather than quietly doing nothing.
+        # Every *other* entry point (scan, watch, the API, hooks) builds
+        # Settings without ever constructing a scheduler, so detection never
+        # depends on the hub being configured.
+        url, pubkeys = settings.require_hub()
+        http = httpx.Client(timeout=180, follow_redirects=True)
+        self.hub = self._build_hub(settings, cache, http, url, pubkeys)
+
     @staticmethod
-    def _build_hub(settings: Settings, cache: IntelCache, http: httpx.Client) -> HubClient | None:
-        """Construct the hub client, or ``None`` when it cannot be trusted."""
-        if not settings.hub_enabled:
-            return None
+    def _build_hub(
+        settings: Settings,
+        cache: IntelCache,
+        http: httpx.Client,
+        url: str,
+        pubkeys: str,
+    ) -> HubClient:
+        """Construct the hub client, or raise if the pinned keys are unusable.
+
+        A malformed key is an error, not a warning that continues: continuing
+        would mean syncing against a key set that verifies nothing, which is
+        indistinguishable from trusting whatever the network returns.
+        """
+        from pillar.config import HubConfigError
+        from pillar_common.bundle import load_public_keys
+
         try:
-            from pillar_common.bundle import load_public_keys
-        except ImportError:
-            log.error(
-                "hub mode needs the 'hub' extra (pip install 'pillar-security[hub]'); "
-                "no intel will sync"
-            )
-            return None
-        try:
-            keys = load_public_keys(settings.hub_pubkeys.get_secret_value())
+            keys = load_public_keys(pubkeys)
         except Exception as exc:  # noqa: BLE001 - a bad key is a config error
-            log.error("PILLAR_HUB_PUBKEYS is malformed (%s); no intel will sync", exc)
-            return None
+            raise HubConfigError(
+                f"PILLAR_HUB_PUBKEYS is malformed: {exc}. Pin the hub's base64 "
+                "ed25519 public key (comma-separate several to rotate keys)"
+            ) from None
         if not keys:
-            log.error("PILLAR_HUB_PUBKEYS listed no usable key; no intel will sync")
-            return None
+            raise HubConfigError(
+                "PILLAR_HUB_PUBKEYS listed no usable key; refusing to sync "
+                "unverified data"
+            )
         return HubClient(
             cache,
             http,
-            hub_url=settings.hub_url,
+            hub_url=url,
             public_keys=keys,
             channel=settings.hub_channel,
             state_dir=settings.state_dir,
@@ -104,90 +95,37 @@ class IntelScheduler:
             max_stale_hours=settings.hub_max_stale_hours,
         )
 
-    def _jobs(self) -> list[tuple[str, object]]:
-        """Build the (name, callable) list for the enabled feeds."""
-        jobs: list[tuple[str, object]] = []
-        # Hub mode is exclusive: the hub already ran these feed clients.
-        if self.hub is not None:
-            jobs.append(
-                (
-                    "hub",
-                    partial(
-                        self.hub.sync,
-                        min_interval=self.settings.hub_interval_minutes * 60,
-                    ),
-                )
+    def _jobs(self) -> list[tuple[str, Any]]:
+        """The single hub job. The hub cadence is the only cadence."""
+        return [
+            (
+                HUB_FEED,
+                partial(
+                    self.hub.sync,
+                    min_interval=self.settings.hub_interval_minutes * 60,
+                ),
             )
-            return jobs
-        if self.mb is not None:
-            jobs.append(
-                (
-                    "mb_recent",
-                    partial(
-                        self.mb.sync_recent,
-                        min_interval=self.settings.mb_recent_interval_minutes * 60,
-                    ),
-                )
-            )
-            jobs.append(
-                (
-                    "mb_full",
-                    partial(
-                        self.mb.sync_full,
-                        min_interval=self.settings.mb_full_interval_hours * 3600,
-                    ),
-                )
-            )
-        if self.otx is not None:
-            jobs.append(
-                (
-                    "otx",
-                    partial(
-                        self.otx.sync_subscribed_pulses,
-                        min_interval=self.settings.otx_interval_minutes * 60,
-                    ),
-                )
-            )
-        if self.yaraify is not None:
-            jobs.append(
-                (
-                    "yaraify_rules",
-                    partial(
-                        self.yaraify.sync_rules,
-                        min_interval=self.settings.yaraify_interval_minutes * 60,
-                    ),
-                )
-            )
-        if self.urlhaus is not None:
-            jobs.append(
-                (
-                    "urlhaus_urls",
-                    partial(
-                        self.urlhaus.sync_urls,
-                        min_interval=self.settings.urlhaus_interval_minutes * 60,
-                    ),
-                )
-            )
-        if self.mb_batches is not None:
-            if self.settings.mb_batches_kind == "daily":
-                jobs.append(("mb_batch_daily", self.mb_batches.sync_daily))
-            else:
-                jobs.append(("mb_batch_hourly", self.mb_batches.sync_hourly))
-        return jobs
+        ]
 
     def sync_once(self) -> dict[str, int]:
-        """Run one pass of all feed syncs (each respects its own min interval)."""
+        """Run one sync pass.
+
+        Never raises. A failed sync keeps the previous snapshot and records
+        ``-1`` — an unreachable hub must not stop a server protecting itself.
+        """
         results: dict[str, int] = {}
         for name, fn in self._jobs():
             try:
                 results[name] = fn()  # type: ignore[operator]
             except Exception:
-                log.exception("feed sync failed: %s (continuing with stale cache)", name)
+                log.exception(
+                    "intel sync failed: %s (continuing with the last good snapshot)", name
+                )
                 results[name] = -1
         return results
 
     def run_forever(self) -> None:
-        log.info("intel scheduler started")
+        log.info("intel scheduler started (source: Pillar Hub, %s)", self.settings.hub_url)
         while not self._stop.is_set():
             self.sync_once()
             self._stop.wait(timeout=60)

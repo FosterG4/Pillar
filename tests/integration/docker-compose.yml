@@ -28,12 +28,14 @@ services:
       PILLAR_MODE: detect-only
       PILLAR_API_SCAN_ROOTS: /home:/var/www:/tmp
       PILLAR_ML_ENABLED: "true"
-      # A throwaway key: the mock feed server ignores it, but the intel clients
-      # only enable the MalwareBazaar and URLhaus feeds when one is configured.
-      PILLAR_MALWAREBAZAAR_AUTH_KEY: integration-mock-auth-key
-      # The intel clients hard-code the abuse.ch hostnames; the feeds container
-      # answers for them over TLS with a throwaway CA.
-      SSL_CERT_FILE: /certs/mock-ca.pem
+      # Threat intel comes from the mock hub container, which serves a genuinely
+      # signed snapshot. This public key is the deterministic test signing key
+      # from tests/integration/mock_hub_server.py (derived from a fixed seed, so
+      # it is stable and worthless outside the test stack) — the agent really
+      # verifies the signature rather than trusting the network.
+      # There are no feed credentials: a Pillar server holds none.
+      PILLAR_HUB_URL: http://feeds:9000/
+      PILLAR_HUB_PUBKEYS: A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
       PILLAR_IT_SHIM_PORT: "8411"
     volumes:
       - home:/home
@@ -84,25 +86,17 @@ services:
       retries: 40
       start_period: 5s
 
+  # The mock Pillar Hub. It serves a genuinely signed snapshot, so the agent
+  # verifies a real ed25519 signature and real part hashes. The service name
+  # stays `feeds` so the existing depends_on/URL wiring keeps working, but it is
+  # no longer a feed server: there is no standalone intel mode to feed.
   feeds:
     build:
       context: ../..
       dockerfile: tests/integration/Dockerfile.feeds
     image: pillar-integration-feeds:latest
-    environment:
-      CERT_DIR: /certs
-    volumes:
-      - certs:/certs
     ports:
       - "9000:9000"
-    # The agent's intel clients resolve the real abuse.ch hostnames; point them
-    # at this container instead of the internet.
-    networks:
-      default:
-        aliases:
-          - mb-api.abuse.ch
-          - yaraify.abuse.ch
-          - urlhaus-api.abuse.ch
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=2)"]
       interval: 3s

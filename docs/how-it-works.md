@@ -37,34 +37,45 @@ and it cannot tell you which cPanel account owns a finding. Pillar adds:
 ## 2. The big picture
 
 ```
-                        ┌──────────────────────────────────────┐
-   abuse.ch / OTX       │            THREAT INTEL              │
-   ────────────────▶    │  MalwareBazaar · OTX · YARAify ·     │
-                        │  URLhaus · MB hourly/daily batches   │
-                        └──────────────┬───────────────────────┘
-                                       │ hashes, YARA rules, URLs
-                                       ▼
-                        ┌──────────────────────────────────────┐
-                        │         INTEL CACHE (SQLite)         │
-                        │  indicators · sync_state · feed_files│
-                        └──────────────┬───────────────────────┘
-                                       │
-              ┌────────────────────────┼────────────────────────┐
-              ▼                        ▼                        ▼
-   ┌────────────────────┐  ┌────────────────────┐  ┌────────────────────┐
-   │   FILE SCANNER     │  │    WAF / RASP      │  │   REST API         │
-   │  bloom → hash →    │  │  rules + 2 ML      │  │  FastAPI on        │
-   │  YARA → heuristics │  │  models            │  │  127.0.0.1:8410    │
-   └─────────┬──────────┘  └─────────┬──────────┘  └─────────┬──────────┘
-             │                       │                       │
-             ▼                       ▼                       ▼
-   ┌────────────────────┐  ┌────────────────────┐  ┌────────────────────┐
-   │   REMEDIATION      │  │  PHP sensor (4A)   │  │  cPanel / WHM      │
-   │  quarantine ·      │  │  C extension (4B)  │  │  plugins (Perl)    │
-   │  clean · WP · cron │  │  auto_prepend_file │  │  + Standardized    │
-   └────────────────────┘  └────────────────────┘  │    Hooks           │
-                                                   └────────────────────┘
+      ┌──────────────────────────────────────────────────────────────────────────────┐
+      │  UPSTREAM FEEDS — only the hub talks to these                                │
+      │  abuse.ch (MalwareBazaar · URLhaus · YARAify) · AlienVault OTX               │
+      └─────────────────────────────────────────┬────────────────────────────────────┘
+                                                │  no feed key on a cPanel server,
+                                                │  no upstream request from a client
+                                                ▼
+      ┌──────────────────────────────────────────────────────────────────────────────┐
+      │  PILLAR HUB — one server of its own, a separate repo                         │
+      │  collect → curate → QA gate on a benign corpus → sign offline                │
+      │  → publish immutable versioned snapshots as static files                     │
+      └─────────────────────────────────────────┬────────────────────────────────────┘
+                                                │  HTTPS, static files only: the channel
+                                                │  pointer first, then the snapshot itself
+                                                ▼
+      ┌──────────────────────────────────────────────────────────────────────────────┐
+      │  PILLAR AGENT — this repo, one per cPanel server                             │
+      │  channel pointer (If-None-Match) → manifest + manifest.sig                   │
+      │  → verify the signature BEFORE reading any field                             │
+      │  → check_acceptance → stage parts, checking size + SHA-256                   │
+      │  → atomic swap → import → install WAF/ML/YARA → go live                      │
+      └──────────┬────────────────────────────┬────────────────────────────┬─────────┘
+                 ▼                            ▼                            ▼
+      ┌────────────────────┐      ┌──────────────────────┐    ┌────────────────────────┐
+      │ INTEL CACHE        │      │ FILE SCANNER         │    │ WAF / RASP             │
+      │ SQLite             │      │ bloom → hash →       │    │ rules + 2 ML           │
+      │ indicators         │      │ YARA → heuristics    │    │ models, live           │
+      └──────────┴─────────┘      └───────────┴──────────┘    └────────────┴───────────┘
+                 ▼                            ▼                            ▼
+      ┌────────────────────┐      ┌──────────────────────┐    ┌────────────────────────┐
+      │ REMEDIATION        │      │ PHP sensor 4A        │    │ REST API               │
+      │ quarantine · clean │      │ C extension 4B       │    │ 127.0.0.1:8410         │
+      │ · WordPress · cron │      │ auto_prepend_file    │    │ cPanel/WHM (Perl)      │
+      └────────────────────┘      └──────────────────────┘    └────────────────────────┘
 ```
+
+Data flows one way: the hub publishes, the client pulls. A Pillar server holds
+the hub's **public** key and the data it downloaded. It holds no feed
+credential, and it sends nothing back.
 
 Three entry points, one shared core:
 
@@ -78,87 +89,189 @@ Three entry points, one shared core:
 
 ## 3. Where the data comes from
 
-Pillar uses **free, crowd-sourced threat intelligence**. Nothing is proprietary
-and nothing is trained on customer data.
+There is one answer, and only one: a **Pillar Hub**.
 
-### 3.1 MalwareBazaar (abuse.ch)
+A hub is a separate server in a separate repository. It collects from the
+upstream feeds (abuse.ch — MalwareBazaar, URLhaus, YARAify — and AlienVault OTX),
+curates what it collected, runs a QA gate against a corpus of known-benign files,
+signs the result with a key that never exists on a cPanel server, and publishes
+immutable versioned snapshots as static files.
 
-**What it gives:** SHA-256 / SHA-1 / MD5 hashes of known malware samples.
+This repository is the **client**. It fetches a snapshot, verifies it, installs
+it, and uses it to scan files and score requests. It never fetches from an
+upstream feed, and it holds no feed credential.
 
-| Feed | URL | Cadence | Content |
-|---|---|---|---|
-| Recent export | `https://mb-api.abuse.ch/v2/files/exports/<AUTH_KEY>/recent.csv` | ≥ 5 min | Hashes from the last 48 h |
-| Full export | `https://mb-api.abuse.ch/v2/files/exports/<AUTH_KEY>/full.csv` | ≥ 1 h | The whole hash set |
-| Hourly batches | `https://datalake.abuse.ch/malware-bazaar/hourly/` | hourly | ZIPs of fresh samples |
-| Daily batches | `https://datalake.abuse.ch/malware-bazaar/daily/` | daily | ZIPs of fresh samples |
+| | Pillar Hub | Pillar (this repo) |
+|---|---|---|
+| Job | collect, curate, gate, sign, publish | verify, install, scan, block, quarantine |
+| Runs on | one server of its own | every cPanel server |
+| Holds | feed API keys, the offline signing key | the hub's **public** key, the downloaded data |
+| Never | scans customer files | fetches from upstream feeds |
 
-**Important detail:** the auth key goes **in the URL path**, not in a header.
-The header form returns 404. This is the single most common integration mistake.
+There is no standalone feed mode. It was removed deliberately rather than
+disabled: two code paths wrote the same cache and could disagree, and a cPanel
+server holding feed credentials is a cPanel server that can leak them. So there
+is no mode switch, no `legacy` flag, no per-server feed key, and no way to skip
+the verification step. `pillar/intel/` contains four modules — `__init__.py`,
+`cache.py`, `hub.py`, `scheduler.py` — and the scheduler has exactly one job,
+named `hub`.
 
-**Batches are hash-only.** Pillar never unpacks or executes a sample. It streams
-each archive member through SHA-256 and discards it. Only the digest reaches the
-cache. This is deliberate: a hosting server must never store live malware.
+`cryptography` and `zstandard` are hard dependencies for the same reason: nothing
+can be verified or unpacked without them. They used to be an optional `hub`
+extra, and an install that skipped the extra synced nothing while looking
+healthy.
 
-### 3.2 AlienVault OTX
+### 3.1 What a snapshot contains
 
-**What it gives:** indicators from "pulses" (community threat reports) —
-file hashes, IPv4 addresses, domains, hostnames, URLs.
+A **snapshot** is an immutable directory named `v<version>-<UTC timestamp>`, for
+example `v000042-20261128T093000Z`. Every publish creates a new one; nothing is
+edited in place.
+
+| File | What it is |
+|---|---|
+| `manifest.json` | The signed description of the snapshot: schema version, snapshot version, `created_at`, `expires_at`, channel, `min_client_version`, the previous version, the part list (file, size, SHA-256, item count), the `sources` map and the QA block |
+| `manifest.sig` | A detached **raw 64-byte ed25519 signature over the exact bytes of `manifest.json`** |
+| `hashes.sha256.bin.zst` | The SHA-256 set as sorted 32-byte digests — no text and no per-hash metadata |
+| `hashes.sha1` / `hashes.md5` parts | Optional, same binary format, 20 and 16 bytes per digest |
+| `iocs.jsonl.zst` | One JSON record per line for the non-hash indicators (IPv4, domain, hostname, URL), each carrying its own source |
+| `yara-rules.tar.zst` | The YARA pack, installed as a whole directory rather than merged |
+| `waf-rules.json` | The WAF rule pack in the agent's JSON format |
+| `waf-rules.txt` | The same rules in the C extension's line format (`id|severity|sources|pattern`) |
+| `ml-supervised.json` | The seed supervised ML model: hashed n-gram weights and metadata |
+
+`manifest.json` is **closed**: unknown top-level fields, unknown part keys and an
+unknown schema are rejected rather than ignored, so a future hub cannot smuggle
+semantics past an older client. `expires_at` is mandatory, and every part named
+in the manifest must be present.
+
+One file in this repository is shared with the hub repository rather than
+implemented twice: `pillar_common/bundle.py`. The two copies are **byte-identical
+on purpose** — it is the definition of the format, and it is what makes "the hub
+writes it, the client reads it" one piece of code instead of two that agree by
+accident. Change it in one repo and copy it to the other in the same change.
+
+### 3.2 The channel pointer
+
+The one mutable object the hub serves is the channel pointer:
+
+```json
+{"latest": 42, "manifest": "snapshots/v000042-20261128T093000Z/manifest.json"}
+```
+
+`channels/stable.json` and `channels/canary.json` are the two channels. `stable`
+is the default; `canary` exists so a server can take a publish before it is
+promoted.
+
+The pointer is **written last**. A snapshot directory is uploaded in full before
+the channel file mentions it, so a client can never follow a pointer to a
+half-written snapshot; the worst case is that it keeps seeing the previous one
+for a little longer.
+
+### 3.3 The sync sequence
+
+`pillar intel sync` — run by `pillar-intel.timer` every 15 minutes, or by hand —
+does one pass:
 
 ```
-GET https://otx.alienvault.com/api/v1/pulses/subscribed?limit=20&page=N
-GET https://otx.alienvault.com/api/v1/pulses/<id>/indicators?limit=100
-Header: X-OTX-API-KEY: <key>
+1. GET channels/<channel>.json with If-None-Match: <last ETag>.
+   304 Not Modified means nothing changed: done, one request, no download.
+2. GET snapshots/<name>/manifest.json and snapshots/<name>/manifest.sig.
+3. VERIFY THE SIGNATURE before reading a single field of the manifest. A bundle
+   that does not verify is discarded, not parsed "carefully".
+4. check_acceptance(): rollback (a version not newer than the installed one),
+   expiry, unknown schema, and min_client_version newer than this build. Any of
+   these rejects the whole bundle and keeps what is installed.
+5. Download each part into <state_dir>/hub/staging/<name>/, checking the size
+   and SHA-256 the manifest recorded for it as the bytes land.
+6. Re-verify the staged directory as a whole: signature plus every part.
+7. Rename the staged directory into snapshots/<name>, then repoint the active
+   pointer — a small text file, replaced atomically.
+8. Import the indicators; install the WAF rules, the ML model and the YARA pack
+   where the agent reads them, and record each artifact so the intel pages show
+   what is installed.
+9. Purge state left by the removed feed mode (idempotent, a no-op after the
+   first success) and prune old snapshots, keeping the last three besides the
+   active one.
 ```
 
-Free tier is roughly 10k calls/day. Pillar syncs incrementally and stores the
-indicator type alongside the value, so a domain hit and a hash hit are
-distinguishable.
+Steps 3 and 5 are the ones that carry the security property. Verification is
+ordered deliberately:
 
-### 3.3 YARAify / YARAhub
+- **Signature before parse.** The ed25519 check runs over the raw manifest bytes
+  first, so a forged manifest never reaches the parser. Fields are read only
+  after a pinned key has proved the publisher wrote them.
+- **Part hashes before use.** Each part is checked against the SHA-256 recorded
+  *inside the already-verified manifest*, so a tampered part is caught even
+  though it arrived as an ordinary HTTP response body.
+- **Pinned keys, more than one allowed.** `PILLAR_HUB_PUBKEYS` is a
+  comma-separated list of base64 ed25519 public keys; a snapshot signed by any
+  one of them is accepted. That is the rotation mechanism: add the new key,
+  publish, then remove the old one once servers have caught up. There is no flag
+  day and no fork in the code.
 
-**What it gives:** ~2000 public YARA rules, contributed by the community.
+**Staging, then swap.** Nothing is written into the live locations while it is
+being downloaded. A sync that dies in the middle leaves a staging directory
+behind (the next sync deletes it) and the previous snapshot still active; there
+is no state where half of the new data and half of the old are both installed.
+The active pointer is a text file rather than a symlink, so the swap works on
+filesystems without symlink support too.
 
-```
-https://yaraify.abuse.ch/yarahub/yaraify-rules.zip
-```
+A running agent does not need a restart to use the new data. `pillar watch`
+re-reads its rule directory every 60 seconds and the scanner rebuilds its hash
+lookup on a short TTL, so a withdrawn hash or a published rule change takes
+effect on its own. The hub client also takes an optional activation callback —
+`on_activate`, called with the newly active snapshot directory after the swap —
+so a long-lived process can reload the moment a snapshot lands instead of waiting
+for its next tick.
 
-**Gotcha:** the documented `/download/yaraify-rules.zip` URL now serves the HTML
-API page. The real bundle is under `/yarahub/`. The ZIP is regenerated every 5
-minutes; do not fetch more often.
+The whole configuration is six settings in `/etc/pillar/pillar.env`:
 
-Only rules whose author set `yarahub_rule_sharing_tlp = TLP:WHITE` are included,
-so the pack is safe to redistribute internally.
+| Setting | Default | Meaning |
+|---|---|---|
+| `PILLAR_HUB_URL` | *(empty)* | Base URL of the hub's published web root. **Required** |
+| `PILLAR_HUB_PUBKEYS` | *(empty)* | Comma-separated base64 ed25519 public keys. **Required** |
+| `PILLAR_HUB_CHANNEL` | `stable` | Which channel pointer to follow: `stable` or `canary` |
+| `PILLAR_HUB_TOKEN` | *(empty)* | Optional bearer token, if the hub requires auth |
+| `PILLAR_HUB_INTERVAL_MINUTES` | `15` | Minimum minutes between syncs |
+| `PILLAR_HUB_MAX_STALE_HOURS` | `72` | Past this age the snapshot is reported stale |
 
-**Critical behaviour:** the YARAify pack is **Windows-PE malware** rules. On a
-hosting server the rules that matter most are PHP webshell rules, which the pack
-does not contain. Pillar therefore **always merges its built-in PHP/webshell
-rules** with any external pack. Loading a pack replaces nothing.
+### 3.4 Provenance is preserved
 
-### 3.4 URLhaus
+Each indicator is stored with the name of the **feed it originally came from** —
+`malwarebazaar`, `urlhaus`, `yaraify`, `otx` — not relabelled `hub`.
 
-**What it gives:** malware-distribution URLs and a ClamAV signature database.
+This is not cosmetic. `pillar intel status`, `GET /api/v1/intel` and the WHM
+Threat intel page report counts per source, and an operator asking "did the
+MalwareBazaar half of the snapshot stop arriving?" needs those numbers to be
+true. It also keeps withdrawals precise: a hash removed by one feed is deleted
+for that source only, so a takedown cannot drop a digest another feed still
+publishes.
 
-```
-https://urlhaus-api.abuse.ch/v2/files/exports/<AUTH_KEY>/<segment>/<file>
-```
+Withdrawals are computed as a **set difference**, not by timestamp. For every
+source the snapshot mentions, the `(value, itype)` pairs it carries are
+subtracted from what is cached for that source and the difference is deleted.
+Comparing timestamps fails when two syncs land inside the same clock second, and
+it fails silently.
 
-**Gotcha:** every `urlhaus.abuse.ch/downloads/*` path returns **410 Gone**. The
-service moved to `urlhaus-api.abuse.ch` with the same key-in-path scheme as
-MalwareBazaar. The exact segment names are behind a login, so Pillar's client
-follows the documented pattern but this feed is the least verified one.
+A source the manifest names but the snapshot no longer carries anything for is a
+complete withdrawal for that source. That is how a false positive the hub pulled
+stops being flagged on every client, instead of surviving until each local cache
+happens to expire.
 
-### 3.5 Fair use
+### 3.5 Fair use, and the consent requirement
 
-abuse.ch data is free under the
-[Fair Use Principles](https://abuse.ch/terms-of-use/#principles):
+The upstream feeds are the hub's problem, not the client's — but their terms
+still bind what a client installs:
 
-- Free for **not-for-profit** use within query/export volume limits.
+- abuse.ch data is free under the
+  [Fair Use Principles](https://abuse.ch/terms-of-use/#principles): free for
+  **not-for-profit** use within query/export volume limits.
 - **Commercial** use of MalwareBazaar, URLhaus and ThreatFox may require a
   Spamhaus subscription.
 - **The data must not be used to train AI models without written consent.**
 
-Pillar enforces the fetch intervals client-side (recent ≥ 5 min, full ≥ 1 h,
-YARAify ≥ 5 min) so it never hammers the service.
+Upstream fetch intervals belong to the hub, because the hub is the process making
+the requests. A cPanel server has no per-feed cadence to tune and no key to leak.
 
 ### 3.5.1 Using abuse.ch data for AI training — the consent requirement
 
@@ -174,7 +287,7 @@ is impossible by accident.
 | Hash lookup during a scan | Yes — reads the indicator table | Allowed: operational use, not training |
 | YARA matching | Yes — reads the rule pack | Allowed: operational use |
 | URL/domain blocklist | Yes | Allowed: operational use |
-| **Training the supervised model** | **No** | Pillar's seed model is trained on an **embedded, hand-written corpus** of synthetic benign and malicious strings. No abuse.ch data is involved. |
+| **Training the supervised model** | **No** | The seed model is built **by the hub** from an **embedded, hand-written corpus** of synthetic benign and malicious strings. No abuse.ch data is involved. The client keeps the same seed as a fallback for a server that has no snapshot yet. |
 | **Building a per-site baseline** | **No** | Learned only from that site's own live traffic. |
 | **Training on your own labelled corpus** | **No** | `pillar waf ml train` reads a JSONL file you supply. |
 
@@ -206,22 +319,100 @@ training data from MalwareBazaar samples.
 matching a YARA rule) is clearly permitted. Training is clearly restricted. The
 grey area in between is not worth the risk without written approval.
 
-**What Pillar will not do for you:** there is no flag, environment variable, or
-CLI option that trains a model on abuse.ch data. Adding one would require the
-consent above, and it is deliberately absent from the codebase.
+**What neither repo will do for you:** there is no flag, environment variable, or
+CLI option — on the hub or on the client — that trains a model on abuse.ch data.
+Adding one would require the consent above, and it is deliberately absent from
+both codebases.
 
-### 3.6 What Pillar does *not* send anywhere
+### 3.6 The YARA rules directory is replaced, not appended to
+
+After a sync, `<state_dir>/yara-rules/` contains **exactly** the snapshot's rules
+and nothing else.
+
+That guarantee is worth stating because the alternative was a real defect.
+`YaraEngine` compiles every `*.yar` and `*.yara` file in that directory, so an
+install that only ever added files would:
+
+- keep running a rule the hub withdrew — a false positive, or an upstream rule
+  the hub's denylist exists to exclude — on every client, forever;
+- leave a server upgraded from the old feed mode carrying thousands of broad
+  public rules the hub had already rejected for exactly the reason the denylist
+  exists.
+
+The install is a staged extract plus a directory swap:
+
+```
+1. extract the pack into <state_dir>/yara-rules.staging-<pid>/
+2. rename <state_dir>/yara-rules/ to yara-rules.previous/
+3. rename the staging directory into place
+4. delete yara-rules.previous/
+```
+
+A reader therefore never sees a mixed or half-written directory, and **a failed
+extraction leaves the previous rules untouched** — a bad snapshot cannot disarm a
+working client. Extraction is also treated as hostile input: caps on uncompressed
+size, member count and rule count, archive paths flattened to bare filenames, and
+dotfiles skipped. A compromised hub must not be able to fill a client's disk or
+write outside the rules directory.
+
+**The built-in PHP/webshell rules are always merged in.** They are compiled
+alongside whatever pack is on disk, never replaced by it. A hub's public rule set
+is largely Windows-PE malware; on a hosting server the rules that decide most
+findings are the PHP webshell ones, and those must never be displaced.
+
+### 3.7 Failure behaviour: fail open on updates, fail closed on unverified data
+
+These pull in opposite directions on purpose, and the boundary between them is
+exactly "is this the update path or the control plane".
+
+**Fail open — the update path.** A hub that is unreachable or serving a bad
+bundle never affects protection:
+
+| Failure | What happens |
+|---|---|
+| Hub unreachable | Keep the last good snapshot, log a redacted warning, `sync()` returns `-1` |
+| Signature does not verify | Bundle discarded before it is parsed; previous snapshot stays |
+| A part fails its size or SHA-256 | Staged data discarded; previous snapshot stays |
+| Expired manifest, unknown schema, client too old | Rejected; previous snapshot stays |
+| Rollback (older version offered) | Rejected and logged as a warning, not a silent no-op |
+
+Scanning, the WAF and quarantine keep running through all of them, off the data
+already on disk. Past `PILLAR_HUB_MAX_STALE_HOURS` (default 72) the health output
+reports the snapshot as **stale** — a warning shown by `pillar intel status` and
+the WHM page, never a failure and never a reason to stop scanning.
+
+**Fail closed — before an unverified install.** A sync with nothing to verify
+against must not fetch at all:
+
+- `pillar intel sync` and building the scheduler raise `HubConfigError` naming
+  the missing setting — `PILLAR_HUB_URL is required` or
+  `PILLAR_HUB_PUBKEYS is required; refusing to sync unverified data` — so
+  `pillar-intel.service` shows as failed instead of quietly doing nothing.
+- A **malformed** public key is an error, not a warning that continues. A key set
+  that verifies nothing is indistinguishable from trusting whatever the network
+  returns, so it is refused.
+- The hub is never treated as "not needed yet": there is no skip option.
+
+`Settings` itself deliberately does **not** validate the hub. `pillar scan`,
+`pillar watch`, the REST API and the cPanel hooks all build `Settings` and must
+keep working on a server with no hub configured — heuristics and YARA still flag
+a webshell with no intel at all. The failure belongs where intel is actually
+required, which is `pillar intel sync` and the scheduler.
+
+### 3.8 What Pillar does *not* send anywhere
 
 Nothing. Pillar never uploads a customer file, a URL, a hash, or a request to any
-third party. The feeds are **pull-only**. There is no telemetry, no cloud
-component, and no phone-home. This is a hard design constraint: a hosting
-provider cannot leak customer data to a vendor.
+third party, and it never phones home. The one outbound request a server makes is
+a `GET` to its own hub, and the hub serves static files.
 
----
+There is no telemetry, no cloud component, and no data flowing back up to the
+hub. This is a hard design constraint: a hosting provider cannot leak customer
+data to a vendor, and a server that reports what it found is a server that leaks
+what its customers run.
 
 ## 4. The intel cache
 
-Everything downloaded lands in one SQLite database (`<state_dir>/pillar.db`).
+Everything a snapshot installs lands in one SQLite database (`<state_dir>/pillar.db`).
 
 ```sql
 CREATE TABLE indicators (
@@ -234,11 +425,21 @@ CREATE TABLE feed_files  (feed TEXT PRIMARY KEY, path TEXT, sha256 TEXT,
                           size INTEGER, items INTEGER, fetched_at INTEGER);
 ```
 
-- `indicators` — the actual IOCs. `itype` is `sha256|sha1|md5|ipv4|domain|hostname|url`.
-- `sync_state` — when each feed last ran, so the minimum interval is respected
-  even across restarts.
-- `feed_files` — downloaded artifacts (the YARA pack, the ClamAV DB), with their
-  SHA-256 so a corrupted download is detectable.
+- `indicators` — the actual IOCs. `itype` is `sha256|sha1|md5|ipv4|domain|hostname|url`,
+  and `source` is the feed the indicator originally came from.
+- `sync_state` — one row, `hub`: when the last sync ran and how many indicators it
+  wrote. It is what `pillar intel status` and the WHM page read.
+- `feed_files` — the artifacts a snapshot installs (`hub_waf_rules`,
+  `hub_waf_rules_c`, `hub_ml_model`, `hub_yara_rules`), with their path, size and
+  SHA-256, so a corrupted install is detectable and the intel pages can show what
+  is actually on disk.
+
+A server upgraded from the removed feed mode still has `sync_state` and
+`feed_files` rows for feeds that no longer exist (`mb_recent`, `otx`,
+`yaraify_rules`, `urlhaus_urls`, ...). The first successful sync drops them, so the
+health pages stop showing a feed that stopped months ago and looks permanently
+broken. Cached indicators are **not** dropped by source: the signed manifest drives
+withdrawals, and those are already precise.
 
 **Why SQLite:** a hosting server has no database budget. SQLite is a single file,
 needs no daemon, and handles the read pattern (many lookups, occasional bulk
@@ -276,7 +477,7 @@ file event (inotify) or scheduled walk
 └───────────┬───────────┘
             ▼
 ┌───────────────────────┐
-│ 5. YARA               │  built-in PHP/webshell rules + the YARAify pack.
+│ 5. YARA               │  built-in PHP/webshell rules + the hub pack.
 │                       │  A YARA match → MALICIOUS.
 └───────────┬───────────┘
             ▼
@@ -291,7 +492,7 @@ file event (inotify) or scheduled walk
 
 ### Why a bloom filter first
 
-The full MalwareBazaar dump is millions of hashes. Loading them into a Python
+A snapshot's SHA-256 set is millions of digests. Loading them into a Python
 `set` costs hundreds of MB. A bloom filter answers "definitely not present" in
 constant time using a few MB, and that is the answer for almost every file on a
 server. Only the rare "maybe" pays for a SQLite lookup.
@@ -507,7 +708,7 @@ Two security properties worth calling out:
 
 | Plugin | Audience | What it shows |
 |---|---|---|
-| WHM admin | hosting admin | all findings, quarantine browser, feed health, ML status |
+| WHM admin | hosting admin | all findings, quarantine browser, intel health, ML status |
 | cPanel user | customer | their own findings, their own quarantine, WAF blocks on their domains |
 
 Both are Perl CGI using `Cpanel::Template`, with a built-in fallback renderer so
@@ -548,7 +749,7 @@ server.
 
 ```
 /opt/pillar/venv/          Python venv with the package
-/etc/pillar/pillar.env     configuration, mode 0600
+/etc/pillar/pillar.env     configuration, mode 0640 root:pillar
 /var/lib/pillar/           state: pillar.db, quarantine/, ml/, watch/
 /var/log/pillar/           logs
 ```
@@ -599,7 +800,7 @@ install; the installer reports it and continues.
 ### Trust boundaries
 
 ```
-internet ──▶ Apache/PHP ──▶ sensor ──loopback──▶ agent ──▶ internet (feeds only)
+internet ──▶ Apache/PHP ──▶ sensor ──loopback──▶ agent ──▶ internet (the hub only)
                               │                    │
                               └── cPanel plugins ──┘
 ```
@@ -612,7 +813,7 @@ plugins are local.
 | Asset | Control |
 |---|---|
 | API token | `SecretStr`, constant-time compare, refuses to start without one |
-| Intel keys | `.env` gitignored, `/etc/pillar/*.conf` mode 0600, `redact()` in every log path |
+| Hub secret | `PILLAR_HUB_TOKEN` is a `SecretStr` and is redacted in every log path; the pinned public key is public by definition |
 | Filesystem | `/scan` path allowlist with symlink resolution |
 | Cross-account data | `assert_own_path` + `filter_own` in the user plugin |
 | Quarantined malware | `chmod 000`, outside the web root, metadata for rollback |
@@ -625,7 +826,9 @@ This distinction is deliberate and appears throughout:
 - **Request path → fail open.** A WAF bug must never take a site down. A missing
   model, a corrupt rule file, an unreachable agent: allow the request.
 - **Control plane → fail closed.** An API that can restore malware must never run
-  unauthenticated. A missing token is a startup failure, not a warning.
+  unauthenticated. A missing token is a startup failure, not a warning — and a
+  client with no pinned hub key refuses to sync rather than install unverified
+  data.
 
 ### What Pillar does not protect against
 
@@ -694,7 +897,8 @@ Someone uploads `shell.php` to `/home/alice/public_html/`.
 
 | Path | Language | Role |
 |---|---|---|
-| `pillar/intel/` | Python | Feed clients, cache, scheduler |
+| `pillar/intel/` | Python | Hub client, cache, scheduler |
+| `pillar_common/bundle.py` | Python | Signed-bundle format, verification and acceptance checks — byte-identical to the hub repo's copy |
 | `pillar/scanner/` | Python | Pipeline, YARA engine, heuristics, watcher |
 | `pillar/remediation/` | Python | Quarantine, cleaner, WordPress, process, policy |
 | `pillar/waf/rules.py` | Python | Rule pack loading and evaluation |
@@ -713,6 +917,7 @@ Someone uploads `shell.php` to `/home/alice/public_html/`.
 ## 16. Further reading
 
 - [Machine-learning detection](ml-model.md) — the two models in depth
+- [Pillar Hub, client side](hub.md) — settings, staleness, confirming a sync, upgrades
 - [Install guide](install.md) — step by step on a cPanel server
 - [Admin guide](admin-guide.md) — day-to-day operation and tuning
 - [API reference](api.md) — every endpoint

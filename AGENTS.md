@@ -6,6 +6,29 @@ Guidance for AI agents and humans contributing to this repository.
 
 A self-hosted antimalware + WAF platform for cPanel hosting servers.
 
+**Pillar is the client, not the data source.** A separate server (the
+**Pillar Hub**) collects threat data from upstream feeds, curates it, runs a QA
+gate, signs it and publishes immutable snapshots. Pillar verifies and installs
+those snapshots, then does the work that needs to be on the box: scanning, the
+real-time watcher, the WAF, ML detection, quarantine and cleaning.
+
+| | Pillar-Hub | Pillar (this repo) |
+|---|---|---|
+| Job | Collect, curate, gate, sign, publish | Scan, block, quarantine |
+| Runs on | one server of its own | every cPanel server |
+| Holds | feed API keys, the offline signing key | the hub's **public** key, the downloaded data |
+| Never | scans customer files | fetches from upstream feeds |
+
+**Read [`docs/ECOSYSTEM.md`](docs/ECOSYSTEM.md) before writing code that touches
+intel.** It is the shared contract with the hub repo: what each side owns, the
+frozen snapshot format, and the failure behaviour that must never change.
+
+**There is no standalone feed mode.** It was removed deliberately: two code paths
+wrote the same cache and could disagree, and a server holding feed credentials is
+a server that can leak them. Do not reintroduce a mode switch, a "legacy" flag, a
+per-server feed key, or a skip option for the hub check — see
+[`docs/hub.md`](docs/hub.md) for what replaced it.
+
 | Layer | Language | Path |
 |---|---|---|
 | Agent (scanner, intel, remediation, REST API) | Python 3.11+ | `pillar/` |
@@ -35,15 +58,41 @@ the Known gaps section.
 | 7 | ML detection (dual model) | ✅ done (no precision benchmark) |
 | 8 | Active-mode safety + privilege split (P0/P1 from review) | ✅ done |
 | 9 | WHM/cPanel integration, cleaner safety gate, hub client (H4/H5/H6) | ✅ done — hub client proven against a real published snapshot |
+| 10 | **Standalone feed mode removed** — the hub is the only intel source | ✅ done |
+
+Phase 10 deleted the five upstream feed clients and their tests, the `fetch`
+helper, and every setting that configured them. The scheduler now has exactly one
+job. `cryptography` and `zstandard` became hard dependencies (they were an
+optional `hub` extra, and `install.sh` installed without it — so that install
+path synced nothing). Three defects found while doing it, all fixed and pinned:
+
+- **The YARA rules directory accumulated forever.** `_extract_yara` wrote into
+  the live directory and never deleted, so a rule the hub withdrew kept running
+  on every client, and a server upgraded from the old feed mode still carried the
+  broad YARAify rules the hub's QA gate and denylist exist to keep out. The
+  install is now a staged extract plus an atomic directory swap, so the directory
+  equals the snapshot exactly and a failed extraction leaves the previous rules
+  intact (`tests/test_hub_yara_swap.py`).
+- **`setup_logging` silently skipped secret redaction** in any process that had
+  already configured logging, because `logging.basicConfig` is a no-op when root
+  has handlers. It now attaches the filter to existing handlers
+  (`tests/test_log_redaction.py`).
+- **The migration must not delete intel.** A first attempt dropped every
+  indicator whose source was not named in the manifest's `sources` block. But
+  that block maps *feed* names to sync times, while indicators carry *source*
+  names — a real published manifest named only `seeded` while its indicators were
+  attributed to `malwarebazaar`/`urlhaus`/`yaraify`. That would have wiped every
+  client's intel on its first sync. Withdrawals stay with
+  `_withdraw_unmentioned`, which compares value sets per source and is precise
+  (`tests/test_hub_migration.py`).
 
 **Not production-ready for active mode.** Detect-only is safe. Before telling
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 1061 tests (956 unit + 105 integration); 1044 passed, 17 skipped.**
-ruff clean, mypy clean (44 files).
-Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
-24 WHM, 54 user-plugin, 133 deploy.
+**Gate: 1049 tests (941 unit + 108 integration); 1032 passed, 17 skipped.**
+ruff clean, mypy clean (39 files), deploy 140/140, WHM 24/24, user-plugin 54/54,
+PHP sensor 37/37, phpt 11/11, 110 hook assertions.
 
 **Install paths verified end to end on real hosts, not just unit-tested:**
 `install.sh` on AlmaLinux 10.3 + cPanel 11.138 (25/25 checks), the **RPM** built
@@ -76,7 +125,7 @@ splits into two trust domains:
 |---|---|---|---|
 | `pillar-watch.service` | `pillar` | **read-only** | detect + report |
 | `pillar-api.service` | `pillar` | **read-only** | REST control plane |
-| `pillar-intel.service` | `pillar` | none | feed sync |
+| `pillar-intel.service` | `pillar` | none | hub snapshot sync |
 | `pillar-remediate.service` | **root** | **read-write** | the only writer |
 
 `pillar-remediate.service` runs `pillar remediate-serve`: it has **no network**

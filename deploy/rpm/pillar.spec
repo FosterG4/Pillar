@@ -110,9 +110,9 @@ if [ -x /usr/bin/python3 ]; then
     # cannot even import it, and hub mode is dead on arrival.
     (
         cd /usr/lib/pillar 2>/dev/null &&
-        /opt/pillar/venv/bin/pip install --quiet --upgrade '.[api,yara,hub]'
+        /opt/pillar/venv/bin/pip install --quiet --upgrade '.[api,yara]'
     ) >/dev/null 2>&1 || \
-        echo "pillar: warning: pip install failed; run: cd /usr/lib/pillar && /opt/pillar/venv/bin/pip install '.[api,yara,hub]'" >&2
+        echo "pillar: warning: pip install failed; run: cd /usr/lib/pillar && /opt/pillar/venv/bin/pip install '.[api,yara]'" >&2
 fi
 
 # Generate the API bearer token on first install.

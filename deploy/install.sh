@@ -412,6 +412,44 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# hub configuration (required: there is no standalone feed mode)
+# ---------------------------------------------------------------------------
+# A Pillar server gets threat intel from exactly one place: a Pillar Hub. There
+# is no mode switch and no per-server abuse.ch/OTX key. An install that finishes
+# without a hub URL and a pinned public key produces a server whose scanner has
+# no intel at all -- heuristics and YARA still work, but the hash and ML data
+# never arrive, and the intel unit fails in a way that is easy to miss.
+#
+# Refusing here is deliberate: the alternative is a "skip" flag, and a skip flag
+# is just standalone mode with extra steps.
+#
+# The deploy test suite sets PILLAR_INSTALL_ALLOW_NO_HUB=1. That override exists
+# ONLY for the test harness; it is not documented for operators and prints a
+# warning so it can never be mistaken for a supported configuration.
+HUB_URL_SET=0
+if [ -f "$ENV_FILE" ]; then
+    if grep -qE '^PILLAR_HUB_URL=.\+' "$ENV_FILE" 2>/dev/null &&
+       grep -qE '^PILLAR_HUB_PUBKEYS=.\+' "$ENV_FILE" 2>/dev/null; then
+        HUB_URL_SET=1
+        ok "hub already configured in $ENV_FILE"
+    fi
+fi
+if [ "$HUB_URL_SET" -eq 0 ]; then
+    if [ "${PILLAR_INSTALL_ALLOW_NO_HUB:-0}" = "1" ]; then
+        warn "PILLAR_INSTALL_ALLOW_NO_HUB=1: continuing without hub settings (test harness only)"
+        warn "this server will not receive threat intel until PILLAR_HUB_URL/PILLAR_HUB_PUBKEYS are set"
+    elif [ "$DRY_RUN" -eq 1 ]; then
+        say "[dry-run] would require PILLAR_HUB_URL and PILLAR_HUB_PUBKEYS in $ENV_FILE"
+    else
+        die "PILLAR_HUB_URL and PILLAR_HUB_PUBKEYS must be set in $ENV_FILE.
+     Pillar has no standalone feed mode: threat intel comes from a Pillar Hub.
+       PILLAR_HUB_URL=https://hub.example.net/pillar/
+       PILLAR_HUB_PUBKEYS=<the hub's base64 ed25519 public key>
+     Then re-run: sh $0"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 SYSTEMD_DIR=/etc/systemd/system
 HAVE_SYSTEMD=0
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -561,12 +599,12 @@ cat <<EOF
 $(printf '%s' "$C_GRN")Pillar installed.$C_OFF
 
 Next steps:
-  1. Add your threat-intel keys (both are free):
+  1. Point this server at your Pillar Hub (it is the only intel source):
        ${C_BLU}vi $ENV_FILE${C_OFF}
-       PILLAR_MALWAREBAZAAR_AUTH_KEY=...   # https://auth.abuse.ch/
-       PILLAR_OTX_API_KEY=...              # https://otx.alienvault.com/
+       PILLAR_HUB_URL=https://hub.example.net/pillar/
+       PILLAR_HUB_PUBKEYS=<the hub's base64 ed25519 public key>
 
-  2. Run the first intel sync (downloads the YARA rule pack):
+  2. Run the first intel sync (downloads the signed snapshot):
        ${C_BLU}systemctl start pillar-intel.service${C_OFF}
        ${C_BLU}$PREFIX/venv/bin/pillar intel status${C_OFF}
 

@@ -116,13 +116,22 @@ wrote 72 probe scripts and zero C code.
 
 ## Key design notes
 
-- **Intel feeds**: MalwareBazaar exports use the auth key **in the URL path**,
-  not a header. YARAify's real bundle is `/yarahub/yaraify-rules.zip` (the
-  documented `/download/` path serves HTML). URLhaus `/downloads/*` returns 410;
-  it moved to `urlhaus-api.abuse.ch/v2/files/exports/<key>/...`.
-- **YARA**: the built-in PHP/webshell rules are always merged with any external
-  pack — the public YARAify pack is Windows-PE malware and would otherwise
-  replace the rules that matter on a hosting server.
+- **Threat intel comes from a Pillar Hub, and only from a hub.** There is no
+  standalone feed mode: the feed clients (`malwarebazaar.py`, `otx.py`,
+  `urlhaus.py`, `yaraify.py`, `mb_batches.py`, `fetch.py`) were deleted and the
+  settings that configured them are gone. The client verifies a signed snapshot
+  (`pillar_common/bundle.py`) and installs it (`pillar/intel/hub.py`); the
+  scheduler has exactly one job, `hub`. Do not reintroduce a mode switch, a
+  per-server feed key, or a skip option for the hub check.
+- **YARA**: the built-in PHP/webshell rules are always merged with the hub's
+  pack — a public rule pack is largely Windows-PE malware and would otherwise
+  replace the rules that matter on a hosting server. The hub's rules directory
+  is **replaced**, not appended to, so a rule the hub withdraws actually stops
+  running.
+- **Fail-open on updates, fail-closed on unverified data.** A hub that is down, a
+  bad signature or a tampered part keeps the last good snapshot and returns
+  `-1`; scanning never stops. A client with no pinned public key refuses to
+  fetch at all.
 - **ML**: two models, mirroring open-appsec. Supervised = logistic regression
   over signed-hashed n-grams (JSON weights). Unsupervised = per-site Welford
   statistics with robust z-score scoring. Pure Python, no numpy. An untrained

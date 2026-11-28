@@ -15,15 +15,18 @@ dependencies = [
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
     "watchdog>=4.0",
+    # Verifying a hub snapshot is the ONLY way to get threat intel, so these are
+    # hard requirements rather than an optional `hub` extra. When they were
+    # optional, deploy/install.sh installed `[api,yara]` without `hub` and the
+    # scheduler logged "hub mode needs the 'hub' extra" and synced nothing --
+    # a server with no rules that still looked healthy.
+    "cryptography>=42",
+    "zstandard>=0.22",
 ]
 
 [project.optional-dependencies]
 yara = ["yara-python>=4.5"]
 api = ["fastapi>=0.111", "uvicorn>=0.30"]
-# Signature verification for snapshots pulled from a Pillar Hub. Optional so
-# standalone installs need no new dependency; `PILLAR_INTEL_SOURCE=hub`
-# requires it.
-hub = ["cryptography>=42", "zstandard>=0.22"]
 dev = [
     "pytest>=8",
     "ruff>=0.4",

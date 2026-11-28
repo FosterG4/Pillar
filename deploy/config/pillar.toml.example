@@ -15,25 +15,17 @@ db_path = "/var/lib/pillar/pillar.db"
 yara_rules_dir = "/var/lib/pillar/yara-rules"
 
 [intel]
-# Free keys: https://auth.abuse.ch/ and https://otx.alienvault.com/
-# Leave empty to disable only the feeds that need them.
-malwarebazaar_auth_key = ""
-otx_api_key = ""
-mb_recent_interval_minutes = 15
-mb_full_interval_hours = 24
-otx_interval_minutes = 60
-
-[intel.yaraify]
-enabled = true
-interval_minutes = 60
-
-[intel.urlhaus]
-enabled = true
+# Threat intel has exactly one source: a Pillar Hub. There is no standalone
+# feed mode and no per-server abuse.ch/OTX key — the hub owns both.
+# Required: with no url or no pubkey, `pillar intel sync` fails loudly and the
+# installer refuses to finish.
+url = "https://hub.example.net/pillar/"
+# base64 ed25519 public key(s); comma-separate several to rotate keys.
+pubkeys = ""
+channel = "stable"
+token = ""
 interval_minutes = 15
-
-[intel.mb_batches]
-enabled = false
-kind = "hourly"
+max_stale_hours = 72
 
 [scanner]
 max_file_size_mb = 20

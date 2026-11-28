@@ -186,17 +186,25 @@ change because root ignores the ownership of the directories it writes.
 
 ## Configuration
 
-`/etc/pillar/pillar.env` (mode `0600 root:pillar`) is read by every unit via
+`/etc/pillar/pillar.env` (mode `0640 root:pillar`) is read by every unit via
 `EnvironmentFile=-/etc/pillar/pillar.env`. Every variable maps to a field on
 `pillar.config.Settings`; the `PILLAR_` prefix is added by pydantic-settings.
 
-Required for full intel coverage (both free):
+**Required** — the hub is the only threat-intel source; there is no standalone
+feed mode and no per-server feed credential:
 
-- `PILLAR_MALWAREBAZAAR_AUTH_KEY` — <https://auth.abuse.ch/>
-- `PILLAR_OTX_API_KEY` — <https://otx.alienvault.com/>
+- `PILLAR_HUB_URL` — the hub's published web root, e.g.
+  `https://hub.example.net/pillar/`
+- `PILLAR_HUB_PUBKEYS` — the hub's base64 ed25519 **public** key. Comma-separate
+  several to rotate keys.
 
-A missing key disables only the feeds that need it; the keyless YARAify feed
-still syncs.
+`install.sh` refuses to finish without both. `pillar intel sync` exits non-zero
+and names the missing setting. There is a test-only override
+`PILLAR_INSTALL_ALLOW_NO_HUB=1` for the deploy suite; it is not a supported
+operator configuration and prints a warning when set.
+
+`cryptography` and `zstandard` are hard dependencies (verifying and unpacking a
+snapshot cannot work without them), so every install path uses `.[api,yara]`.
 
 `config/pillar.toml.example` documents an optional TOML layout. **The agent
 does not read TOML yet** — `pillar.config.Settings` uses pydantic-settings

@@ -724,55 +724,91 @@ testing the ML models alone.
 
 ---
 
-## 9. Intel feed cadence and fair use
+## 9. Threat intel: the hub, and what fair use means here
 
 ### What syncs, and how often
 
-| Feed | Key | Client-enforced minimum | What it gives you |
-|---|---|---|---|
-| MalwareBazaar `recent.csv` | abuse.ch | 5 min | SHA-256/SHA-1/MD5 of the last 48 h |
-| MalwareBazaar `full.csv` | abuse.ch | 1 h | Full hash dump |
-| AlienVault OTX pulses | OTX | 10 min | Hashes, IPs, domains, URLs |
-| YARAify / YARAhub | none | 5 min | ~2000 public YARA rules (TLP:WHITE only) |
-| URLhaus ClamAV DB | abuse.ch | 5 min | Active malware-distribution signatures |
-| URLhaus URL list | abuse.ch | 5 min | One malware URL per line |
-| MalwareBazaar batches | none | 1 h / 24 h | Fresh samples, hashed then discarded |
+There is one source: your **Pillar Hub**. The client asks for
+`channels/<channel>.json`; if the channel has not changed the hub answers `304`
+and the sync costs one conditional request and no download.
 
-The timer fires every 15 minutes. Each client additionally refuses to fetch
-more often than its own minimum, so a 15-minute tick never exceeds the abuse.ch
-limits.
+| Setting | Default | Meaning |
+|---|---|---|
+| `PILLAR_HUB_URL` | *(empty, required)* | The hub's published web root |
+| `PILLAR_HUB_PUBKEYS` | *(empty, required)* | The hub's base64 ed25519 public key(s) |
+| `PILLAR_HUB_CHANNEL` | `stable` | `stable` or `canary` |
+| `PILLAR_HUB_INTERVAL_MINUTES` | `15` | Minimum minutes between syncs |
+| `PILLAR_HUB_MAX_STALE_HOURS` | `72` | Past this, health reports "stale" |
+
+`pillar-intel.timer` fires every 15 minutes. `PILLAR_HUB_INTERVAL_MINUTES` is a
+floor inside the client: a longer value skips syncs, a shorter one cannot make
+the timer fire sooner.
+
+There are no feed credentials on this server and no per-feed cadence to tune. The
+upstream fetch intervals belong to the hub — it is the one making those requests.
+
+### What a snapshot gives you
+
+A verified snapshot installs hashes (SHA-256/1/MD5), IOCs, public YARA rules, WAF
+rules and a seed supervised ML model. Two properties matter operationally:
+
+- **Withdrawals propagate.** The hub removes a hash that turned out to be a false
+  positive, and the next sync deletes it here. The directory of YARA rules is
+  replaced to match the snapshot, so a withdrawn rule stops running.
+- **Provenance is preserved.** Each indicator keeps the name of the feed it
+  actually came from, so the per-source counts on the Threat intel page are
+  truthful rather than all relabelled "hub".
+
+The built-in PHP/webshell rules are always merged in. A hub's public rule pack is
+largely Windows-PE malware and must never displace the rules that matter on a
+hosting server.
 
 ### Fair use
 
-abuse.ch data is free under the
-[Fair Use Principles](https://abuse.ch/terms-of-use/#principles):
+Your hub is the component that fetches upstream data, so the upstream terms bind
+the hub, not each cPanel server:
 
-- Free for not-for-profit use within query/export volume limits.
-- **Commercial use of MalwareBazaar, URLhaus and ThreatFox may require a
-  Spamhaus subscription.**
-- abuse.ch data **must not** be used to train AI models without written
-  consent.
+- abuse.ch data is free under the
+  [Fair Use Principles](https://abuse.ch/terms-of-use/#principles) — free for
+  not-for-profit use within query/export volume limits.
+- **Commercial use of MalwareBazaar, URLhaus and ThreatFox may require a Spamhaus
+  subscription.**
+- abuse.ch data **must not** be used to train AI models without written consent.
+- **Redistributing the data to servers you do not run may count as
+  redistribution** under those terms. If third parties pull from your hub, read
+  the hub's legal checklist before you publish to them.
 
-Pillar never trains on feed data. The ML corpora are operator-supplied.
+Pillar never trains on feed data. The ML corpora are operator-supplied, and
+per-site baselines learn only from that site's own traffic.
 
 ### Manual sync
 
 ```bash
 systemctl start pillar-intel.service
 /opt/pillar/venv/bin/pillar intel sync
-/opt/pillar/venv/bin/pillar intel sync --only yaraify_rules
 /opt/pillar/venv/bin/pillar intel status
 ```
 
-`--only` filters the reported result dictionary; the pass still runs every
-enabled feed.
+`--only` filters the reported result dictionary; the pass still runs the sync.
+There is only one job, named `hub`.
 
-### MalwareBazaar batches
+`pillar intel sync` **exits non-zero** when the hub is not configured, naming the
+missing setting. That is deliberate: a failed `pillar-intel.service` is visible,
+whereas a sync that silently does nothing is not. A sync that runs but cannot
+reach the hub reports `-1` and still exits 0 — the previous snapshot keeps
+working.
 
-Off by default. When enabled, the client downloads the newest hourly or daily
-ZIP, derives SHA-256 indicators from the member names (abuse.ch names each
-member `<sha256>.zip`), and **discards the samples**. Nothing is unpacked into
-a web-accessible path. Caps: 512 MB archive, 50 000 members.
+### Force a full re-download
+
+The ETag of the last channel pointer is cached under `<state_dir>/hub/`. Removing
+it makes the next sync a full fetch rather than a conditional one:
+
+```bash
+rm -f /var/lib/pillar/hub/*.etag
+/opt/pillar/venv/bin/pillar intel sync
+```
+
+---
 
 ---
 
@@ -800,8 +836,8 @@ journalctl -u 'pillar-*' --vacuum-time=30d
 | Artifact | Location | Typical size | Grows because |
 |---|---|---|---|
 | Intel SQLite | `/var/lib/pillar/pillar.db` | tens of MB | Every indicator, finding, quarantine record and WAF event |
-| YARA rules | `/var/lib/pillar/yara-rules` | ~2–20 MB | YARAify rewrites the pack each sync |
-| URLhaus artifacts | `/var/lib/pillar/feeds` | a few MB | Rewritten each sync |
+| YARA rules | `/var/lib/pillar/yara-rules` | ~2–20 MB | Replaced wholesale each sync; never grows unbounded |
+| Hub snapshots | `/var/lib/pillar/hub/snapshots` | bounded | The last three are kept; older ones are pruned |
 | Baselines | `/var/lib/pillar/ml/baselines` | ~50–500 KB per site | One file per site |
 | Quarantine vault | `/var/lib/pillar/quarantine` | unbounded | Nothing prunes it |
 

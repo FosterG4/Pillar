@@ -27,7 +27,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from pillar.config import Settings
+from pillar.config import HubConfigError, Settings
 from pillar.intel.cache import IntelCache
 from pillar.intel.hub import HubClient
 from pillar.intel.scheduler import IntelScheduler
@@ -298,16 +298,22 @@ def test_sync_imports_hashes_from_a_signed_snapshot(hub, key, cache) -> None:  #
 
 
 def test_detection_works_with_no_abuse_ch_keys(tmp_path: Path, key, pubkey) -> None:
-    """Acceptance criterion 1: hub mode needs no upstream credentials."""
+    """Acceptance criterion 1: the hub is the only intel source.
+
+    There are no per-server feed credentials to be missing any more: a server
+    holds only the hub URL and its pinned public key.
+    """
     settings = Settings(
         state_dir=tmp_path,
-        intel_source="hub",
         hub_url="https://hub.test/pillar",
         hub_pubkeys=public_key_b64(key),
         _env_file=None,
     )
-    assert settings.malwarebazaar_auth_key.get_secret_value() == ""
-    assert settings.otx_api_key.get_secret_value() == ""
+    # The removed standalone credentials must not exist at all.
+    assert not hasattr(settings, "malwarebazaar_auth_key")
+    assert not hasattr(settings, "otx_api_key")
+    assert not hasattr(settings, "intel_source")
+    assert settings.hub_configured is True
     scheduler = IntelScheduler(settings, IntelCache(tmp_path / "i.db"))
     assert [name for name, _ in scheduler._jobs()] == ["hub"]
 
@@ -628,26 +634,82 @@ def test_hostile_yara_archive_member_is_not_written(hub, key, tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Standalone mode unchanged
+# 6. Loud failure in the right place (replaces the old standalone-mode tests)
+#
+# The hub is the only source, so "no hub configured" must not be a silent no-op.
+# It must raise where intel is actually needed, naming the missing setting, and
+# it must NOT break anything that does not need intel.
 # ---------------------------------------------------------------------------
 
 
-def test_standalone_mode_builds_no_hub_client(tmp_path: Path) -> None:
+def test_missing_hub_url_is_a_loud_error(tmp_path: Path) -> None:
+    """Building the scheduler with no hub URL raises, naming the setting."""
     settings = Settings(state_dir=tmp_path, _env_file=None)
-    assert settings.intel_source == "standalone"
-    scheduler = IntelScheduler(settings, IntelCache(tmp_path / "i.db"))
-    assert scheduler.hub is None
-    assert "hub" not in [name for name, _ in scheduler._jobs()]
+    assert settings.hub_configured is False
+    with pytest.raises(HubConfigError) as excinfo:
+        IntelScheduler(settings, IntelCache(tmp_path / "i.db"))
+    assert "PILLAR_HUB_URL" in str(excinfo.value)
 
 
-def test_hub_mode_without_keys_is_disabled_not_half_enabled(tmp_path: Path) -> None:
-    """A hub with no pinned key must not silently trust the network."""
+def test_missing_hub_pubkeys_is_a_loud_error(tmp_path: Path) -> None:
+    """A URL with no pinned key must refuse: nothing could be verified."""
     settings = Settings(
-        state_dir=tmp_path, intel_source="hub", hub_url="https://hub.test/x", _env_file=None
+        state_dir=tmp_path, hub_url="https://hub.test/x", _env_file=None
     )
-    assert settings.hub_enabled is False
+    with pytest.raises(HubConfigError) as excinfo:
+        IntelScheduler(settings, IntelCache(tmp_path / "i.db"))
+    message = str(excinfo.value)
+    assert "PILLAR_HUB_PUBKEYS" in message
+    assert "unverified" in message
+
+
+def test_malformed_pubkeys_is_an_error_not_a_warning(tmp_path: Path) -> None:
+    """A key that cannot be parsed must stop the sync, not degrade it."""
+    settings = Settings(
+        state_dir=tmp_path,
+        hub_url="https://hub.test/x",
+        hub_pubkeys="this-is-not-a-base64-ed25519-key",
+        _env_file=None,
+    )
+    with pytest.raises(HubConfigError) as excinfo:
+        IntelScheduler(settings, IntelCache(tmp_path / "i.db"))
+    assert "PILLAR_HUB_PUBKEYS" in str(excinfo.value)
+
+
+def test_scanning_does_not_require_hub_configuration(tmp_path: Path) -> None:
+    """Detection must never depend on intel being configured.
+
+    ``pillar scan``, the watcher and the API all build Settings. If a missing
+    hub raised from Settings itself, a server with no hub could not even scan
+    for webshells — the exact opposite of fail-open.
+    """
+    # Building Settings must work with no hub at all — not raise.
+    settings = Settings(state_dir=tmp_path, _env_file=None)
+    assert settings.hub_configured is False
+    cache = IntelCache(tmp_path / "i.db")
+    from pillar.scanner.pipeline import Scanner
+    from pillar.scanner.yara_engine import YaraEngine
+
+    scanner = Scanner(cache, YaraEngine(tmp_path / "yara"))
+    target = tmp_path / "shell.php"
+    target.write_text('<?php if(isset($_GET["c"])){echo shell_exec($_GET["c"]);} ?>')
+    result = scanner.scan_file(target)
+    # No intel at all, and the heuristic layer still condemns a webshell.
+    assert result.verdict.value in ("malicious", "suspicious")
+
+
+def test_a_failed_sync_returns_minus_one_and_keeps_scanning(tmp_path: Path) -> None:
+    """``sync_once`` never raises: fail-open on the update path."""
+
+    settings = Settings(
+        state_dir=tmp_path,
+        hub_url="http://127.0.0.1:9/",  # discard port: connection refused
+        hub_pubkeys=public_key_b64(generate_keypair()),
+        _env_file=None,
+    )
     scheduler = IntelScheduler(settings, IntelCache(tmp_path / "i.db"))
-    assert scheduler.hub is None
+    results = scheduler.sync_once()
+    assert results == {"hub": -1}
 
 
 # ---------------------------------------------------------------------------

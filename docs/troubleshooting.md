@@ -160,163 +160,122 @@ systemctl show pillar.target -p Wants
 
 ---
 
-## 2. `pillar intel sync` returns 401
+## 2. `pillar intel sync` fails
 
-### 2.1 The key is in the wrong place
+There is one intel source: a Pillar Hub. These are the hub failures you can hit,
+in the order you are likely to hit them.
 
-**Symptom**
-
-```text
-httpx.HTTPStatusError: Client error '401 Unauthorized' for url
-'https://mb-api.abuse.ch/v2/files/exports/recent.csv'
-```
-
-Note the URL: **no key in it**.
-
-**Cause** — MalwareBazaar and URLhaus exports put the auth key **in the URL
-path**, not in a header:
-
-```text
-https://mb-api.abuse.ch/v2/files/exports/<AUTH_KEY>/recent.csv
-https://urlhaus-api.abuse.ch/v2/files/exports/<AUTH_KEY>/clamav/urlhaus.ndb
-```
-
-`MalwareBazaarClient._export_url()` builds exactly that. A 401 with no key in
-the URL means `PILLAR_MALWAREBAZAAR_AUTH_KEY` is empty, so the client was never
-constructed — but then you would see a warning, not a 401. A 401 **with** the
-key in the URL means the key itself is wrong.
-
-The single-hash query API is the exception: it uses an `Auth-Key` **header**
-against `https://mb-api.abuse.ch/api/v1/`.
-
-**Fix**
-
-```bash
-grep '^PILLAR_MALWAREBAZAAR_AUTH_KEY=' /etc/pillar/pillar.env
-```
-
-- Empty → the feed is disabled by design. Set the key.
-- Present → verify it at <https://auth.abuse.ch/>. A key is per-account and can
-  be revoked.
-
-**Confirm**
-
-```bash
-/opt/pillar/venv/bin/pillar intel sync --only mb_recent
-```
-
-### 2.2 The key is truncated
-
-**Symptom** — 401 even though the key looks right in the file.
-
-**Cause** — a trailing space, a stray quote, or a line continuation. The env
-file is parsed by pydantic-settings, which does **not** strip quotes the way a
-shell does.
-
-**Fix**
-
-```bash
-# show the exact bytes of the line
-grep '^PILLAR_MALWAREBAZAAR_AUTH_KEY=' /etc/pillar/pillar.env | cat -A
-```
-
-Expected: `PILLAR_MALWAREBAZAAR_AUTH_KEY=abc123...$` — no `^M`, no trailing
-space, no quotes.
-
-```ini
-# wrong
-PILLAR_MALWAREBAZAAR_AUTH_KEY="abc123"
-# right
-PILLAR_MALWAREBAZAAR_AUTH_KEY=abc123
-```
-
-**Confirm**
-
-```bash
-/opt/pillar/venv/bin/pillar intel sync --only mb_recent
-```
-
-### 2.3 URLhaus returns 410 Gone
+### 2.1 `PILLAR_HUB_URL is required`
 
 **Symptom**
 
 ```text
-Client error '410 Gone' for url 'https://urlhaus.abuse.ch/downloads/...'
+error: PILLAR_HUB_URL is required: Pillar has no standalone feed mode, so
+threat intel can only come from a Pillar Hub
 ```
 
-**Cause** — the old `/downloads/*` paths are retired. URLhaus moved to
-`https://urlhaus-api.abuse.ch/v2/files/exports/<key>/...`.
+and `systemctl status pillar-intel.service` shows a failed unit.
 
-**Fix** — you are running an old build. The current code uses the new base
-(`pillar/intel/urlhaus.py`, `EXPORT_BASE`). Upgrade:
-
-```bash
-cd /usr/local/src/Pillar && git pull && sh deploy/install.sh
-```
-
-**Confirm**
-
-```bash
-grep -n 'EXPORT_BASE' /opt/pillar/venv/lib/python3.11/site-packages/pillar/intel/urlhaus.py
-# must show https://urlhaus-api.abuse.ch/v2/files/exports
-```
-
-### 2.4 OTX returns 403
-
-**Symptom**
-
-```text
-Client error '403 Forbidden' for url 'https://otx.alienvault.com/api/v1/pulses/subscribed'
-```
-
-**Cause** — `PILLAR_OTX_API_KEY` is missing, wrong, or the account has no
-subscriptions. The key travels in an `X-OTX-API-KEY` header.
+**Cause** — the server has no hub configured. Pillar used to fall back to
+fetching the feeds itself; that mode is gone, so there is nothing to fall back
+to. This is a *loud* failure by design: the alternative is a server that looks
+healthy and has no threat data.
 
 **Fix**
 
 ```bash
-grep '^PILLAR_OTX_API_KEY=' /etc/pillar/pillar.env
+grep -E '^PILLAR_HUB_(URL|PUBKEYS)=' /etc/pillar/pillar.env
 ```
 
-Get the key from <https://otx.alienvault.com/> → Settings → API key. An account
-with zero subscribed pulses returns an empty list, not a 403.
+Add both, then `systemctl restart pillar-intel.timer` and
+`pillar intel sync`. Note that `pillar scan` never needed this and still works
+without a hub — a server with no intel still flags webshells from heuristics and
+YARA.
 
-**Confirm**
+### 2.2 `PILLAR_HUB_PUBKEYS is required; refusing to sync unverified data`
+
+**Cause** — a URL with no pinned key. Nothing could verify a snapshot, so the
+client refuses to fetch at all rather than trust whatever the network returns.
+
+**Fix** — put the hub's base64 ed25519 **public** key in
+`PILLAR_HUB_PUBKEYS`. Comma-separate several during a key rotation.
+
+### 2.3 `PILLAR_HUB_PUBKEYS is malformed`
+
+**Symptom** — `error: PILLAR_HUB_PUBKEYS is malformed: ...`
+
+**Cause** — the value is not a base64 ed25519 public key: a truncated paste, a
+private key pasted by mistake, or extra whitespace/quotes.
+
+**Fix** — copy the key exactly as `pillar-hub keygen` printed it. A malformed
+key is an error rather than a warning that continues, because continuing would
+mean verifying against a key set that verifies nothing.
 
 ```bash
-/opt/pillar/venv/bin/pillar intel sync --only otx
+grep '^PILLAR_HUB_PUBKEYS=' /etc/pillar/pillar.env | cat -A
 ```
 
-### 2.5 Intel cadence settings have no effect
+Expected: `PILLAR_HUB_PUBKEYS=<base64>=$` — no `^M`, no trailing space, no
+surrounding quotes.
 
-**Symptom** — you set `PILLAR_MB_RECENT_INTERVAL_MINUTES=60` and the feed still
-syncs every 15 minutes.
+### 2.4 `channel pointer returned HTTP 404`
+
+**Cause** — `PILLAR_HUB_URL` points somewhere that is not the published web
+root. The client asks for `<url>/channels/stable.json`.
+
+**Fix** — the URL must be the directory that contains `channels/` and
+`snapshots/`, e.g. `https://hub.example.net/pillar/`, not the repository root
+and not the snapshot directory.
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' \
+  "$(grep '^PILLAR_HUB_URL=' /etc/pillar/pillar.env | cut -d= -f2-)/channels/stable.json"
+# must be 200
+```
+
+### 2.5 `manifest signature does not match any pinned public key`
+
+**Cause** — the snapshot on the hub was signed with a different key than the one
+this server pinned. Usually the hub rotated its signing key, or the client was
+given the key from a different channel.
+
+**Fix** — read the public key from the hub (`pillar-hub status` shows it, or the
+hub's `.env`), and add it to `PILLAR_HUB_PUBKEYS`, comma-separated with the old
+one, so both verify during the rotation. Remove the old key once every server has
+synced.
+
+Confirmed behaviour, reproduced against a real published hub: a tampered
+manifest is rejected, the previous snapshot stays active, and the cache is
+untouched.
+
+### 2.6 The snapshot is always "stale"
+
+**Cause** — the hub is unreachable, or the sync is failing and the last good
+snapshot keeps ageing. Staleness is a warning, not a failure: scanning, the WAF
+and quarantine keep working.
+
+**Fix**
+
+```bash
+pillar intel sync              # is the sync failing, and why?
+journalctl -u pillar-intel -n 50 --no-pager
+pillar intel status            # age of the installed snapshot
+```
+
+If the sync reports `-1` while the hub is healthy, the bundle is being rejected —
+look for the reason in the warning line.
+
+### 2.7 The sync interval seems to be ignored
 
 **Cause** — `pillar intel sync` is run by `pillar-intel.timer`, which fires
-every 15 minutes (`OnUnitActiveSec=15min`). Each feed then checks its own
-interval from `Settings` and skips the fetch if the cache is still fresh. A
-setting *faster* than the timer cannot take effect; a setting *slower* than the
-timer only skips fetches, it does not reschedule the unit.
+every 15 minutes. `PILLAR_HUB_INTERVAL_MINUTES` is a *floor* inside the client:
+if it is set longer than the timer, syncs are skipped until the floor passes. A
+setting shorter than the timer cannot take effect; change the timer instead.
 
-Each setting's validation lower bound matches the feed's documented minimum.
-These module constants are the defaults used when a client is called without an
-explicit interval:
-
-| Client | Constant | Value |
-|---|---|---|
-| `MalwareBazaarClient` | `MIN_RECENT_INTERVAL` | 300 s |
-| `MalwareBazaarClient` | `MIN_FULL_INTERVAL` | 3600 s |
-| `OtxClient` | `min_interval` default | 600 s |
-| `YaraifyClient` | `MIN_INTERVAL` | 300 s |
-| `UrlhausClient` | `MIN_INTERVAL` | 300 s |
-| `MalwareBazaarBatchClient` | `MIN_HOURLY_INTERVAL` / `MIN_DAILY_INTERVAL` | 3600 s / 86400 s |
-
-**Fix** — set the interval you want and, if it is shorter than 15 minutes,
-change the timer cadence to match:
-
-```bash
-systemctl edit pillar-intel.timer
-```
+One thing to know before you lower it: an unchanged channel costs **one**
+conditional request (`If-None-Match` → `304`) and no download, so a fast timer is
+cheap. The upstream abuse.ch/OTX rate limits are the *hub's* problem now, not
+each server's.
 
 ```ini
 [Timer]
@@ -332,8 +291,9 @@ systemctl restart pillar-intel.timer
 
 ```bash
 systemctl list-timers pillar-intel.timer --no-pager
-pillar intel status          # per-feed last-sync timestamps
+pillar intel status
 ```
+---
 
 ---
 
@@ -415,8 +375,8 @@ print("available:", e.available, "rules:", e.rule_count, "skipped:", e.skipped_c
 
 ### 3.3 Antivirus is locking the rule files
 
-**Symptom** — on a Windows development box, rules written by the YARAify sync
-are unreadable immediately after download.
+**Symptom** — on a Windows development box, rules written by the hub sync are
+unreadable immediately after the swap.
 
 **Cause** — Windows Defender scans a freshly written file and holds a lock.
 `_compile_dir()` catches `OSError` per file and counts it in `_skipped`.
@@ -433,39 +393,41 @@ journalctl -u pillar-api.service | grep 'cannot read'
 
 ### 3.4 YARA rules never appear
 
-**Symptom** — `/var/lib/pillar/yara-rules` is empty after a sync.
+**Symptom** — `/var/lib/pillar/yara-rules` is empty, or rule files from an old
+install are still there, after a sync.
 
-**Cause** — the YARAify download failed. Two historical traps:
+**Cause** — the snapshot's YARA part was not installed. Possibilities:
 
-1. The documented `/download/` URL now serves the **HTML API page**, not a ZIP.
-   The real bundle is `https://yaraify.abuse.ch/yarahub/yaraify-rules.zip`.
-2. `PILLAR_YARAIFY_ENABLED=false`.
+1. the last sync was rejected or the hub was unreachable — it logs
+   `hub sync failed, keeping the previous snapshot: <reason>`;
+2. the snapshot genuinely carries no rules (a hub-side data problem, not a
+   client one);
+3. a stale snapshot is still active because every newer one failed verification.
 
 **Fix**
 
 ```bash
-grep '^PILLAR_YARAIFY_ENABLED=' /etc/pillar/pillar.env   # must be true
-grep -n 'RULES_ZIP_URL' /opt/pillar/venv/lib/python3.11/site-packages/pillar/intel/yaraify.py
-# must show https://yaraify.abuse.ch/yarahub/yaraify-rules.zip
-```
-
-Then force a sync (the client skips if it fetched within 5 minutes):
-
-```bash
-sqlite3 /var/lib/pillar/pillar.db "DELETE FROM sync_state WHERE feed='yaraify_rules';"
-/opt/pillar/venv/bin/pillar intel sync --only yaraify_rules
-```
-
-**Confirm**
-
-```bash
+/opt/pillar/venv/bin/pillar intel sync          # what does the sync say?
+/opt/pillar/venv/bin/pillar intel status        # installed version and artifacts
 ls -1 /var/lib/pillar/yara-rules/*.yar | wc -l
-/opt/pillar/venv/bin/pillar intel status | jq '.feed_files.yaraify_rules'
 ```
 
-If the download is not a valid ZIP the client logs
-`YARAify: downloaded bundle is not a valid ZIP` and writes nothing.
+Two behaviours worth knowing:
 
+- **The rules directory is replaced, not appended to.** After a successful sync
+  it contains exactly the snapshot's rules, so a rule the hub withdrew is
+  deleted. If files from an older install are still present and the sync reports
+  success, the snapshot itself contains them.
+- `pillar intel status` reports the rule-file count under
+  `feed_files.hub_yara_rules`.
+
+If you need to force a re-download, the ETag is cached under
+`<state_dir>/hub/`; deleting that file makes the next sync a full fetch:
+
+```bash
+rm -f /var/lib/pillar/hub/*.etag
+/opt/pillar/venv/bin/pillar intel sync
+```
 ---
 
 ## 4. The WAF sensor returns 404 for every URL
