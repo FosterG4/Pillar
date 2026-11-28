@@ -362,12 +362,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dependencies=[Depends(require_token)],
     )
     async def post_restore(request: Request, record_id: str) -> RestoreResponse:
-        """Restore a quarantined file to its original location."""
+        """Restore a quarantined file to its original location.
+
+        The API is unprivileged and runs with ``/home`` read-only, so it cannot
+        write a file back into a customer web root itself. Restoring has to go
+        through ``pillar-remediate.service`` over its unix socket, exactly like
+        the CLI does. Calling ``state.vault.restore()`` here instead fails with
+        ``OSError: [Errno 30] Read-only file system`` -- the 500 the WHM page
+        showed, which made the Restore button useless.
+        """
         state = _state(request)
         if state.vault is None:
             raise HTTPException(status_code=503, detail="quarantine vault is unavailable")
+
+        restorer = state.privileged_client()
         try:
-            restored = state.vault.restore(record_id)
+            if restorer is not None:
+                restored = restorer.restore(record_id)
+            else:
+                # Only reachable for an operator running the API by hand with
+                # write access (no helper socket): the local vault can work.
+                restored = state.vault.restore(record_id)
         except KeyError:
             raise HTTPException(
                 status_code=404, detail=f"unknown quarantine record: {record_id}"
@@ -376,6 +391,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "the privileged remediation helper is required to restore files; "
+                    f"it is unavailable or refused the request ({exc})"
+                ),
+            ) from exc
         return RestoreResponse(record_id=record_id, restored_to=str(restored))
 
     # --- intel ----------------------------------------------------------

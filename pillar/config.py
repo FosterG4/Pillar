@@ -160,11 +160,33 @@ class Settings(BaseSettings):
         self.resolved_backup_dir.mkdir(parents=True, exist_ok=True)
 
 
+#: Where the installer puts the system configuration on a real server.
+SYSTEM_ENV_FILE = Path("/etc/pillar/pillar.env")
+
+
 def load_settings() -> Settings:
-    """Load settings; PILLAR_ENV_FILE overrides the default .env location."""
+    """Load settings, preferring the server's configuration file.
+
+    Resolution order, highest priority first:
+
+    1. ``PILLAR_ENV_FILE`` -- an explicit file (tests, alternate installs).
+    2. ``/etc/pillar/pillar.env`` when it exists -- this is what the systemd
+       units point at, and what the installer writes.
+
+    3. defaults (``~/.pillar``), which is right for a development checkout.
+
+    Step 2 matters because the CLI is run *by hand* on a server: a root shell
+    has ``HOME=/root``, so without it ``pillar scan`` would write findings,
+    quarantine records and the vault into ``/root/.pillar`` while the services
+    use ``/var/lib/pillar``. The operator quarantines a file, the WHM page
+    shows an empty vault, and the file is in neither place they would look.
+    That happened on the test server before this was added.
+    """
     env_file = os.environ.get("PILLAR_ENV_FILE")
     if env_file and Path(env_file).is_file():
         return Settings(_env_file=env_file)  # type: ignore[call-arg]
+    if SYSTEM_ENV_FILE.is_file():
+        return Settings(_env_file=str(SYSTEM_ENV_FILE))  # type: ignore[call-arg]
     return Settings()
 
 

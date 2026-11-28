@@ -12,6 +12,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from fastapi import Request
 
@@ -123,6 +124,28 @@ class AppState:
     @property
     def uptime_seconds(self) -> float:
         return time.monotonic() - self.started_at
+
+    def privileged_client(self) -> Any | None:
+        """A client for the privileged remediation helper, or ``None``.
+
+        This process runs as the unprivileged ``pillar`` user with ``/home``
+        read-only, so anything that writes into a customer web root -- restore
+        above all -- has to go through ``pillar-remediate.service``. Returns
+        ``None`` when the helper socket is absent or not answering, which is
+        only correct for an operator running the API with write access by hand.
+        """
+        socket_path = self.settings.state_dir / "remediate.sock"
+        try:
+            if not socket_path.exists():
+                return None
+            from pillar.remediation.privileged import PrivilegedClient
+
+            client = PrivilegedClient(socket_path)
+            client.ping()
+        except Exception as exc:  # noqa: BLE001 - degrade, do not fail the API
+            log.warning("remediation helper unavailable (%s); restore degrades", exc)
+            return None
+        return client
 
 
 def build_state(settings: Settings) -> AppState:

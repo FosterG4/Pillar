@@ -40,7 +40,7 @@ the Known gaps section.
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 1044 tests (921 unit + 105 integration), ruff clean, mypy clean (44 files).**
+**Gate: 1050 tests (927 unit + 105 integration), ruff clean, mypy clean (44 files).**
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
 24 WHM, 54 user-plugin, 133 deploy (verified on AlmaLinux 10.3 + cPanel 11.138
 and on Debian 12).
@@ -382,7 +382,10 @@ perl cpanel/whm-plugin/tests/test_pillar_pm.pl
 
 ## Secrets
 
-- Keys live in `.env` (gitignored) and `/etc/pillar/pillar.env` (chmod 600).
+- Keys live in `.env` (gitignored) and `/etc/pillar/pillar.env`, which is
+  **`0640 root:pillar`** — group-readable, because the watcher and API run as
+  the `pillar` user and must read their own configuration. `0600` makes those
+  units die with `PermissionError`.
 - `.env.example` holds **empty placeholders only**.
 - Before committing, verify:
   ```powershell

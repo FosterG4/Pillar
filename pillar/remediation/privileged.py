@@ -626,6 +626,19 @@ class PrivilegedClient:
             message = str(response.get("error") or "unknown error")
             if response.get("kind") == "path":
                 raise PathNotAllowed(message)
+            # Preserve the exception type the local vault would have raised, so
+            # a caller's error mapping works whether the operation ran locally
+            # or over the socket. Without this an "already restored" record
+            # surfaced as a bare HelperError and the API answered 500 instead
+            # of 409.
+            if message.startswith("ValueError:"):
+                raise ValueError(message.split(":", 1)[1].strip()) from None
+            if message.startswith("FileNotFoundError:"):
+                raise FileNotFoundError(message.split(":", 1)[1].strip()) from None
+            if message.startswith("KeyError:"):
+                raise KeyError(message.split(":", 1)[1].strip()) from None
+            if message.startswith("PermissionError:"):
+                raise PermissionError(message.split(":", 1)[1].strip()) from None
             raise HelperError(message)
         return response.get("result") or {}
 

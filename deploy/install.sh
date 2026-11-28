@@ -336,16 +336,23 @@ if [ -f "$ENV_FILE" ]; then
 else
     say "creating $ENV_FILE from example"
     if [ -f "$SCRIPT_DIR/config/pillar.env.example" ]; then
-        run install -m 0600 -o root -g "$SVC_GROUP" \
+        run install -m 0640 -o root -g "$SVC_GROUP" \
             "$SCRIPT_DIR/config/pillar.env.example" "$ENV_FILE"
     else
         warn "config/pillar.env.example missing; creating empty env file"
-        run install -m 0600 -o root -g "$SVC_GROUP" /dev/null "$ENV_FILE"
+        run install -m 0640 -o root -g "$SVC_GROUP" /dev/null "$ENV_FILE"
     fi
 fi
-# Re-assert permissions even when the file already existed.
+# Re-assert ownership and permissions even when the file already existed.
+#
+# 0640 root:pillar, not 0600: the watcher and API units run as the `pillar`
+# user and must be able to READ this file (it carries PILLAR_API_TOKEN and
+# PILLAR_STATE_DIR). With 0600 the process cannot open its own configuration
+# and the unit dies with "PermissionError: /etc/pillar/pillar.env", which took
+# the whole API down on the test server. Group read is the minimum that lets
+# the services start; the secret is still unreadable to anyone else.
 run chown root:"$SVC_GROUP" "$ENV_FILE"
-run chmod 0600 "$ENV_FILE"
+run chmod 0640 "$ENV_FILE"
 
 # ---------------------------------------------------------------------------
 # systemd units
@@ -360,10 +367,10 @@ run chmod 0600 "$ENV_FILE"
 say "configuring the API token"
 if [ ! -f "$ENV_FILE" ]; then
     if [ -f "$SCRIPT_DIR/config/pillar.env.example" ]; then
-        run install -m 0600 -o root -g "$SVC_GROUP" "$SCRIPT_DIR/config/pillar.env.example" "$ENV_FILE" \
-            || run install -m 0600 "$SCRIPT_DIR/config/pillar.env.example" "$ENV_FILE"
+        run install -m 0640 -o root -g "$SVC_GROUP" "$SCRIPT_DIR/config/pillar.env.example" "$ENV_FILE" \
+            || run install -m 0640 "$SCRIPT_DIR/config/pillar.env.example" "$ENV_FILE"
     else
-        run install -m 0600 /dev/null "$ENV_FILE"
+        run install -m 0640 /dev/null "$ENV_FILE"
     fi
 fi
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -382,7 +389,10 @@ elif [ -f "$ENV_FILE" ]; then
             sed "s|^PILLAR_API_TOKEN=.*|PILLAR_API_TOKEN=$new_token|" "$ENV_FILE" > "$tmp"
             cat "$tmp" > "$ENV_FILE"
             rm -f "$tmp"
-            chmod 0600 "$ENV_FILE"
+            # 0640 root:pillar -- the services run as `pillar` and must be able
+            # to read their own configuration. Tightening this to 0600 here
+            # (as it once was) kills pillar-api with PermissionError.
+            chmod 0640 "$ENV_FILE"
             API_TOKEN_SET=1
             ok "generated a new PILLAR_API_TOKEN"
         else
@@ -555,7 +565,7 @@ Next steps:
        ${C_BLU}$PREFIX/venv/bin/pillar quarantine list${C_OFF}
      Then set PILLAR_MODE=active in $ENV_FILE when you are ready.
 
-  Config:  $ENV_FILE  (0600 root:$SVC_GROUP)
+  Config:  $ENV_FILE  (0640 root:$SVC_GROUP)
   State:   $STATE_DIR
   Logs:    journalctl -u 'pillar-*'
 EOF
