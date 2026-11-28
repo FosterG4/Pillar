@@ -154,6 +154,26 @@ class Scanner:
         self._lookup: HashLookup | None = None
         self._lookup_built_at: float = 0.0
 
+    def reload(self, yara_rules_dir: Path | None = None) -> bool:
+        """Pick up new YARA rules and force a hash-lookup rebuild.
+
+        Called after a hub installs a new snapshot. Without it a running agent
+        keeps matching the rules it compiled at start-up, so a published rule
+        fix has no effect until someone restarts the service -- and a hash
+        withdrawn upstream stays active for up to the 300 s lookup TTL.
+
+        The hash lookup is cheap to rebuild and already refreshes on a timer;
+        clearing it here makes a sync take effect immediately rather than
+        eventually.
+
+        Returns:
+            ``True`` when the YARA rule set was replaced.
+        """
+        changed = self._yara.reload(yara_rules_dir)
+        self._lookup = None
+        self._lookup_built_at = 0.0
+        return changed
+
     def _refresh_lookup(self, ttl: float = 300.0) -> None:
         now = time.time()
         if self._lookup is not None and now - self._lookup_built_at < ttl:

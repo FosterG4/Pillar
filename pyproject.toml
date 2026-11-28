@@ -20,17 +20,23 @@ dependencies = [
 [project.optional-dependencies]
 yara = ["yara-python>=4.5"]
 api = ["fastapi>=0.111", "uvicorn>=0.30"]
+# Signature verification for snapshots pulled from a Pillar Hub. Optional so
+# standalone installs need no new dependency; `PILLAR_INTEL_SOURCE=hub`
+# requires it.
+hub = ["cryptography>=42", "zstandard>=0.22"]
 dev = [
     "pytest>=8",
     "ruff>=0.4",
     "mypy>=1.10",
+    "cryptography>=42",
+    "zstandard>=0.22",
 ]
 
 [project.scripts]
 pillar = "pillar.cli:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["pillar"]
+packages = ["pillar", "pillar_common"]
 
 [tool.ruff]
 line-length = 100

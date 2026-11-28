@@ -27,19 +27,20 @@ the Known gaps section.
 | 0 | Scaffold, config, secrets | ✅ done |
 | 1 | Intel pipeline + hash scanner | ✅ done |
 | 2 | YARA + heuristics + quarantine | ✅ done |
-| 3 | Full remediation | ⚠️ done, but cleaner corrupts files (see gaps) |
+| 3 | Full remediation | ✅ done (cleaner refuses to write invalid PHP) |
 | 4A | WAF PHP sensor | ✅ done |
 | 4B | WAF C Zend extension | ✅ done |
 | 5 | REST API + cPanel/WHM plugins + hooks | ✅ done |
 | 6 | Packaging, docs, integration tests | ⚠️ systemd verified; RPM/DEB not installed-tested |
 | 7 | ML detection (dual model) | ✅ done (no precision benchmark) |
 | 8 | Active-mode safety + privilege split (P0/P1 from review) | ✅ done |
+| 9 | WHM/cPanel integration, cleaner safety gate, hub client (H4/H5) | ✅ done |
 
 **Not production-ready for active mode.** Detect-only is safe. Before telling
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 981 tests (876 unit + 105 integration), ruff clean, mypy clean (41 files).**
+**Gate: 1017 tests (912 unit + 105 integration), ruff clean, mypy clean (44 files).**
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
 23 WHM, 54 user-plugin, 132 deploy (verified on AlmaLinux 10.3 + cPanel 11.138
 and on Debian 12).
@@ -51,9 +52,10 @@ cleaner so `CLEAN` silently skipped (P0-3); and a single heuristic hit was
 enough to reach `MALICIOUS` (P0-4). Those are gone — see the review in
 `PILLAR-REVIEW-AGENTS.md` and the `docs/admin-guide.md` verdict table.
 
-That does **not** make active mode production-ready: the cleaner still corrupts
-files (Known gaps above) and several OS rows in the README matrix are untested.
-Detect-only is the supported mode until both are resolved.
+That does **not** make active mode production-ready: repairable injections are
+still quarantined rather than cleaned (Known gaps above), and several OS rows in
+the README matrix are untested. Detect-only remains the supported mode until
+both are resolved.
 
 ### The privilege model (do not undo this)
 
@@ -86,21 +88,22 @@ Rules for future changes:
 
 ### Known gaps
 
-**Cleaner span granularity (open, found while testing P0-1 on real hardware).**
-`detect_injections()` returns the span the *heuristic matched* — for
-`eval($_POST["cmd"]);` that is `eval($_POST`, not the statement. Excising it
-leaves `["cmd"]);` behind: invalid PHP, on a file that previously parsed. In
-active mode the cleaner therefore reports `success=True` while corrupting the
-file. The fix must widen a detected span to a removable statement at excision
-time (keeping `detect_injections` exact, because its callers rely on
-match-precise offsets), and `tests/test_cleaner.py` must be updated: it
-currently asserts `removed_bytes == len(matched span)`, which encodes the buggy
-behaviour. Reproduce with:
+**Cleaner span granularity (mitigated).** `detect_injections()` returns the span
+the *heuristic matched* — for `eval($_POST["cmd"]);` that is `eval($_POST`, not
+the statement. Excising it alone leaves `["cmd"]);`: invalid PHP, on a file that
+previously parsed.
 
-```
-python -c "from pillar.remediation.cleaner import detect_injections as d; \
-c='<?php\necho 1;\neval(\$_POST[\"c\"]);\n'; print(d(c))"
-```
+`clean_file()` now **refuses to write** a result that `php -l` rejects
+(`PILLAR_PHP_BINARY`, skipped when no PHP binary exists), returning
+`success=False` with the reason, so the policy layer falls back to quarantine
+instead of breaking a site. Verified against a real `php -l`: all four
+reproduction cases now leave the file intact and report failure.
+
+Still open: a *repairable* injection is quarantined rather than cleaned, because
+excision is span-based. The durable fix is to widen the span to a whole
+statement before excising, which requires `detect_injections` to keep returning
+match-precise offsets for its other callers. Until then active mode is safe but
+blunt.
 
 The `p8-*` items and the upload-check gap are closed:
 

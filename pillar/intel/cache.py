@@ -88,6 +88,75 @@ class IntelCache:
         )
         self._conn.commit()
 
+    # --- removals ---
+    #
+    # The cache was append-only, which meant a takedown could never reach a
+    # client: an indicator the hub withdrew stayed in every local database
+    # forever. A false positive (a legitimate file flagged as malware) has to be
+    # retractable, so these exist.
+
+    def delete_values(self, values: list[tuple[str, str, str]]) -> int:
+        """Delete specific ``(value, itype, source)`` rows; returns rows removed.
+
+        Deleting by the full key (rather than by value alone) means a takedown
+        from one feed cannot drop the same hash another feed still reports.
+        """
+        if not values:
+            return 0
+        before = self._conn.total_changes
+        self._conn.executemany(
+            "DELETE FROM indicators WHERE value = ? AND itype = ? AND source = ?",
+            [(v.lower(), itype, source) for v, itype, source in values],
+        )
+        self._conn.commit()
+        return self._conn.total_changes - before
+
+    def delete_older_than(self, source: str, ts: int) -> int:
+        """Delete every indicator from *source* not seen since *ts*.
+
+        Used after a snapshot import: rows the new snapshot did not mention are
+        stale for that source and have been withdrawn upstream.
+        """
+        before = self._conn.total_changes
+        self._conn.execute(
+            "DELETE FROM indicators WHERE source = ? AND last_seen < ?",
+            (source, int(ts)),
+        )
+        self._conn.commit()
+        return self._conn.total_changes - before
+
+    def delete_source(self, source: str) -> int:
+        """Delete every indicator from *source*; returns rows removed."""
+        before = self._conn.total_changes
+        self._conn.execute("DELETE FROM indicators WHERE source = ?", (source,))
+        self._conn.commit()
+        return self._conn.total_changes - before
+
+    def values_for_source(self, source: str) -> set[tuple[str, str]]:
+        """Every ``(value, itype)`` cached for *source*.
+
+        Used to compute exact withdrawals: the set a new snapshot carries is
+        subtracted from this, and the difference is deleted. Comparing value
+        sets is deterministic, unlike comparing timestamps, which fails when
+        two syncs land in the same clock second.
+        """
+        rows = self._conn.execute(
+            "SELECT value, itype FROM indicators WHERE source = ?", (source,)
+        ).fetchall()
+        return {(str(value), str(itype)) for value, itype in rows}
+
+    def delete_values_for_source(self, source: str, values: list[tuple[str, str]]) -> int:
+        """Delete specific ``(value, itype)`` pairs belonging to *source*."""
+        if not values:
+            return 0
+        before = self._conn.total_changes
+        self._conn.executemany(
+            "DELETE FROM indicators WHERE source = ? AND value = ? AND itype = ?",
+            [(source, value, itype) for value, itype in values],
+        )
+        self._conn.commit()
+        return self._conn.total_changes - before
+
     def record_feed_file(
         self, feed: str, path: str, sha256: str, size: int, items: int
     ) -> None:

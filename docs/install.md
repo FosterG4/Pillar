@@ -164,6 +164,27 @@ is `None`, the resolved path is shown.
 | `PILLAR_MB_BATCHES_ENABLED` | bool | `false` | Download MalwareBazaar hourly/daily sample batches and derive hashes. Samples are never written to disk. |
 | `PILLAR_MB_BATCHES_KIND` | `hourly` \| `daily` | `hourly` | Which batch cadence to follow. |
 
+#### Pillar Hub (central intel source, optional)
+
+A hub is a central server that runs the feed clients once and publishes signed,
+versioned snapshots. Clients that set `PILLAR_INTEL_SOURCE=hub` pull those
+snapshots instead of each polling abuse.ch, so the MalwareBazaar and OTX keys
+above are then **not used at all**.
+
+| Variable | Type | Default | Meaning |
+|---|---|---|---|
+| `PILLAR_INTEL_SOURCE` | `standalone` \| `hub` | `standalone` | `standalone` behaves exactly as before. |
+| `PILLAR_HUB_URL` | url | *(empty)* | Base URL of the hub's published web root, e.g. `https://hub.example.net/pillar`. |
+| `PILLAR_HUB_PUBKEYS` | str | *(empty)* | Comma-separated base64 Ed25519 public keys. A snapshot signed by **any** pinned key is accepted, which is the key-rotation path. Required in hub mode: without it the client refuses to trust anything and logs that no intel will sync. |
+| `PILLAR_HUB_CHANNEL` | `stable` \| `canary` | `stable` | Which channel pointer to follow. |
+| `PILLAR_HUB_TOKEN` | secret | *(empty)* | Optional bearer token for a private hub. Never logged. |
+| `PILLAR_HUB_INTERVAL_MINUTES` | int | `15` | `>= 5`. How often to poll the channel pointer. |
+| `PILLAR_HUB_MAX_STALE_HOURS` | int | `72` | `>= 1`. Past this age the health endpoint and the WHM page report the intel as stale. It **never** blocks scanning. |
+
+Hub mode requires the optional extra: `pip install 'pillar-security[hub]'`
+(pulls in `cryptography` and `zstandard`). Without it, hub mode logs an error
+and syncs nothing rather than failing to start.
+
 #### Machine learning
 
 | Variable | Type | Default | Meaning |

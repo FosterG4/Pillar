@@ -67,6 +67,7 @@ rule PHP_Obfuscated_Payload
 
 class YaraEngine:
     def __init__(self, rules_dir: Path | None = None) -> None:
+        self._rules_dir = rules_dir
         self._rules = None
         self._rule_count = 0
         self._skipped = 0
@@ -83,6 +84,68 @@ class YaraEngine:
             log.exception("failed to compile YARA rules; YARA scanning disabled")
             self._rules = None
             self._rule_count = 0
+
+    @property
+    def rules_dir(self) -> Path | None:
+        return self._rules_dir
+
+    def reload(self, rules_dir: Path | None = None) -> bool:
+        """Recompile the rule set in place, optionally from a new directory.
+
+        A hub installs new rules under the state directory while the agent is
+        running; without this the process keeps matching yesterday's rules until
+        someone restarts it, and a rule published to fix a false positive has no
+        effect until then. The compile is all-or-nothing: if the new directory
+        yields nothing usable, the previous rule set is kept rather than
+        disabling YARA on a live server.
+
+        Args:
+            rules_dir: Directory to load instead. ``None`` reloads the current.
+
+        Returns:
+            ``True`` when the rule set changed, ``False`` when YARA is
+            unavailable or the reload failed and the old rules were retained.
+        """
+        if not YARA_AVAILABLE:
+            return False
+        target = rules_dir if rules_dir is not None else self._rules_dir
+        previous_rules = self._rules
+        previous_count = self._rule_count
+        previous_skipped = self._skipped
+        previous_dir = self._rules_dir
+
+        self._rules = None
+        self._rule_count = 0
+        self._skipped = 0
+        self._rules_dir = target
+        try:
+            if target and target.is_dir():
+                self._compile_dir(target)
+            if self._rules is None:
+                self._rules = yara.compile(source=BUILTIN_RULES)
+                self._rule_count = 3
+        except Exception:
+            log.exception("YARA reload failed; keeping the previous rule set")
+            self._rules = previous_rules
+            self._rule_count = previous_count
+            self._skipped = previous_skipped
+            self._rules_dir = previous_dir
+            return False
+
+        if self._rules is None and previous_rules is not None:
+            self._rules = previous_rules
+            self._rule_count = previous_count
+            self._skipped = previous_skipped
+            self._rules_dir = previous_dir
+            return False
+
+        log.info(
+            "YARA: reloaded %d rule files from %s (%d skipped)",
+            self._rule_count,
+            target,
+            self._skipped,
+        )
+        return True
 
     def _compile_dir(self, rules_dir: Path) -> None:
         """Compile the built-in rules plus every .yar/.yara file in `rules_dir`.

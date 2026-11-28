@@ -9,6 +9,7 @@ import httpx
 
 from pillar.config import Settings
 from pillar.intel.cache import IntelCache
+from pillar.intel.hub import HubClient
 from pillar.intel.malwarebazaar import MalwareBazaarClient
 from pillar.intel.mb_batches import MalwareBazaarBatchClient
 from pillar.intel.otx import OtxClient
@@ -27,37 +28,97 @@ class IntelScheduler:
         auth_key = settings.malwarebazaar_auth_key.get_secret_value()
         otx_key = settings.otx_api_key.get_secret_value()
 
+        self.hub: HubClient | None = None
+        self.mb: MalwareBazaarClient | None = None
+        self.otx: OtxClient | None = None
+        self.yaraify: YaraifyClient | None = None
+        self.urlhaus: UrlhausClient | None = None
+        self.mb_batches: MalwareBazaarBatchClient | None = None
+
+        # Hub mode replaces the standalone feeds entirely: the hub already runs
+        # them and publishes the result, so polling abuse.ch from every client
+        # as well would double the rate-limit exposure and let the two views
+        # disagree. Missing settings disable it rather than half-enabling it.
+        if settings.intel_source == "hub":
+            self.hub = self._build_hub(settings, cache, http)
+            if self.hub is None:
+                log.warning(
+                    "PILLAR_INTEL_SOURCE=hub but the hub is not usable "
+                    "(need PILLAR_HUB_URL and PILLAR_HUB_PUBKEYS); no intel will sync"
+                )
+            self._stop = threading.Event()
+            return
+
         # A missing credential disables only the feeds that need it; the
         # keyless feeds (YARAify) must still sync.
-        self.mb: MalwareBazaarClient | None = None
         if auth_key:
             self.mb = MalwareBazaarClient(auth_key, cache, http)
         else:
             log.warning("MalwareBazaar auth key not set; hash feeds disabled")
 
-        self.otx: OtxClient | None = None
         if otx_key:
             self.otx = OtxClient(otx_key, cache, http)
         else:
             log.warning("OTX API key not set; pulse sync disabled")
 
-        self.yaraify: YaraifyClient | None = None
         if settings.yaraify_enabled:
             self.yaraify = YaraifyClient(cache, settings.resolved_yara_rules_dir, http)
 
-        self.urlhaus: UrlhausClient | None = None
         if settings.urlhaus_enabled and auth_key:
             self.urlhaus = UrlhausClient(auth_key, cache, settings.resolved_feeds_dir, http)
 
-        self.mb_batches: MalwareBazaarBatchClient | None = None
         if settings.mb_batches_enabled:
             self.mb_batches = MalwareBazaarBatchClient(cache, http)
 
         self._stop = threading.Event()
 
+    @staticmethod
+    def _build_hub(settings: Settings, cache: IntelCache, http: httpx.Client) -> HubClient | None:
+        """Construct the hub client, or ``None`` when it cannot be trusted."""
+        if not settings.hub_enabled:
+            return None
+        try:
+            from pillar_common.bundle import load_public_keys
+        except ImportError:
+            log.error(
+                "hub mode needs the 'hub' extra (pip install 'pillar-security[hub]'); "
+                "no intel will sync"
+            )
+            return None
+        try:
+            keys = load_public_keys(settings.hub_pubkeys.get_secret_value())
+        except Exception as exc:  # noqa: BLE001 - a bad key is a config error
+            log.error("PILLAR_HUB_PUBKEYS is malformed (%s); no intel will sync", exc)
+            return None
+        if not keys:
+            log.error("PILLAR_HUB_PUBKEYS listed no usable key; no intel will sync")
+            return None
+        return HubClient(
+            cache,
+            http,
+            hub_url=settings.hub_url,
+            public_keys=keys,
+            channel=settings.hub_channel,
+            state_dir=settings.state_dir,
+            token=settings.hub_token.get_secret_value(),
+            max_stale_hours=settings.hub_max_stale_hours,
+        )
+
     def _jobs(self) -> list[tuple[str, object]]:
         """Build the (name, callable) list for the enabled feeds."""
         jobs: list[tuple[str, object]] = []
+        # Hub mode is exclusive: the hub already ran these feed clients.
+        if self.hub is not None:
+            jobs.append(
+                (
+                    "hub",
+                    partial(
+                        self.hub.sync,
+                        min_interval=self.settings.hub_interval_minutes * 60,
+                    ),
+                )
+            )
+            return jobs
         if self.mb is not None:
             jobs.append(
                 (

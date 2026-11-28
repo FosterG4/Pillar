@@ -89,6 +89,35 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8410
 
+    # --- Pillar Hub (central intel source) ---
+    #: ``standalone`` runs the abuse.ch/OTX clients locally; ``hub`` pulls signed
+    #: snapshots from a central server instead and needs no upstream keys.
+    intel_source: Literal["standalone", "hub"] = "standalone"
+    hub_url: str = ""
+    #: Comma-separated base64 Ed25519 public keys. More than one is the key
+    #: rotation path: a snapshot signed by any pinned key is accepted.
+    hub_pubkeys: SecretStr = SecretStr("")
+    hub_channel: str = "stable"
+    hub_token: SecretStr = SecretStr("")
+    hub_interval_minutes: int = Field(default=15, ge=5)
+    #: Past this age the health endpoint and the WHM page warn that intel is
+    #: stale. It never blocks scanning: an unreachable hub must not stop a site
+    #: from being protected by the last good snapshot.
+    hub_max_stale_hours: int = Field(default=72, ge=1)
+
+    @property
+    def hub_enabled(self) -> bool:
+        """Whether hub mode is both selected and usable.
+
+        A ``hub`` source with no URL or no pinned key cannot verify anything, so
+        it is treated as disabled rather than silently trusting the network.
+        """
+        return (
+            self.intel_source == "hub"
+            and bool(self.hub_url.strip())
+            and bool(self.hub_pubkeys.get_secret_value().strip())
+        )
+
     @property
     def resolved_quarantine_dir(self) -> Path:
         return self.quarantine_dir or (self.state_dir / "quarantine")

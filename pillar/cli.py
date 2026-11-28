@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import typer
@@ -36,6 +37,10 @@ app.add_typer(waf_app, name="waf")
 waf_app.add_typer(ml_app, name="ml")
 
 log = get_logger(__name__)
+
+#: How often the long-running watcher re-checks its YARA rule directory, so a
+#: hub-published rule change takes effect without a restart.
+RULES_RELOAD_SECONDS = 60.0
 
 
 def _ctx():
@@ -331,8 +336,23 @@ def watch(
         f"(debounce={effective_debounce:.1f}s, mode={effective_mode}). Ctrl-C to stop."
     )
 
+    # Hot reload: a hub installs new rules under the state directory while this
+    # process runs. Without a periodic check the watcher would keep matching the
+    # rules it compiled at start-up until someone restarted the service, so a
+    # published rule fix would have no effect. Reload is cheap when nothing
+    # changed (a directory scan), so a short interval is acceptable.
+    rules_dir = settings.resolved_yara_rules_dir
+    next_reload = time.monotonic() + RULES_RELOAD_SECONDS
+
     try:
         while not stop.is_set():
+            if time.monotonic() >= next_reload:
+                next_reload = time.monotonic() + RULES_RELOAD_SECONDS
+                try:
+                    if scanner.reload(rules_dir):
+                        log.info("reloaded rules from %s", rules_dir)
+                except Exception:  # noqa: BLE001 - never stop watching over a reload
+                    log.exception("rule reload failed; keeping the current rules")
             try:
                 target = pending.get(timeout=0.5)
             except queue.Empty:
