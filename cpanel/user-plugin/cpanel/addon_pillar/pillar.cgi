@@ -96,15 +96,29 @@ sub _render {
     my ($template, $vars) = @_;
 
     if (_have_cpanel_template()) {
+        # Cpanel::Template::process_template() does not die when no template
+        # set named 'pillar' is registered: it prints nothing and returns. The
+        # earlier `return if $ok` therefore returned undef, the page body came
+        # out empty with "Use of uninitialized value $body" warnings, and the
+        # cPanel icon led nowhere. Capture what it emits and only accept the
+        # cPanel renderer when it produced something.
+        my $captured = '';
         my $ok = eval {
+            open my $fh, '>', \$captured or die "in-memory handle: $!";
+            my $old = select $fh;
             Cpanel::Template::process_template('pillar', {
                 template => $template,
                 %$vars,
             });
+            select $old;
+            close $fh;
             1;
         };
-        return if $ok;
-        warn "pillar: Cpanel::Template failed: $@" if $@;
+        if ( $ok && length($captured) > 32 ) {
+            return $captured;
+        }
+        warn "pillar: Cpanel::Template produced no output for '$template'" if $@;
+        # Fall through to the bundled renderer.
     }
 
     # Fallback: a deliberately small renderer. It supports [% name %] scalar
@@ -258,15 +272,23 @@ sub _lookup {
 
 sub _page {
     my ($action, $title, $body, $extra) = @_;
+    # A renderer that returns nothing must not turn the page into a blank
+    # 407-byte response with uninitialized-value warnings in the log.
+    $body = '' unless defined $body;
+    $extra ||= {};
     my $vars = {
-        %{ $extra || {} },
+        %$extra,
         action => $action,
         title  => $title,
         body   => $body,
         nav    => _nav($action),
         health => $extra->{health} // '',
     };
-    return _render('header', $vars) . $body . _render('footer', $vars);
+    my $header = _render('header', $vars);
+    my $footer = _render('footer', $vars);
+    $header = '' unless defined $header;
+    $footer = '' unless defined $footer;
+    return $header . $body . $footer;
 }
 
 sub _nav {

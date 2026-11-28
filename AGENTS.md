@@ -139,6 +139,23 @@ render `$params->{token}` — the *request's* token — so the first load render
 an empty hidden field and no later form could ever work. It now always renders
 the session token.
 
+**cPanel user plugin: same empty-render bug as WHM.** The end-user CGI had the
+identical `_render()` defect -- `Cpanel::Template::process_template('pillar')`
+returns without printing when no such template set is registered, and
+`return if $ok` handed back undef. The page body came out empty (407 bytes of
+"Use of uninitialized value" warnings) so the cPanel icon led nowhere.
+Fixed the same way: capture the output, accept the cPanel renderer only when it
+actually produced a page, else use the bundled MiniTT. _page() also guards
+against an undef body now. Verified: 5731 bytes titled "Pillar Security --
+Security overview".
+
+**cPanel feature flag must be registered, not just noted.** The DynamicUI entry
+declares `feature=pillar_security`, and cPanel hides the icon for an account
+whose feature list lacks that flag. The installer used to print "add it in
+Feature Manager" and move on, so on a fresh server the icon never appeared.
+cpanel/user-plugin/install.sh now writes pillar_security=1 into
+/var/cpanel/features/* itself.
+
 **Cleaner span granularity (mitigated).** `detect_injections()` returns the span
 the *heuristic matched* — for `eval($_POST["cmd"]);` that is `eval($_POST`, not
 the statement. Excising it alone leaves `["cmd"]);`: invalid PHP, on a file that

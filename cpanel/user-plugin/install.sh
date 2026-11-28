@@ -68,15 +68,48 @@ fi
 
 # --- feature list ----------------------------------------------------------
 
-# The dynamicui entry references feature=pillar_security. If the feature list
-# does not include it, the icon will not appear.
-if [ -x /usr/local/cpanel/bin/whmapi1 ]; then
-    say "Checking the pillar_security feature flag"
-    if ! /usr/local/cpanel/bin/whmapi1 list_features 2>/dev/null | grep -q pillar_security; then
-        say "  NOTE: add 'pillar_security=1' to the account feature lists that should see the icon."
-        say "        WHM > Packages > Feature Manager"
-    fi
+# The dynamicui entry references feature=pillar_security, and cPanel only shows
+# the icon to an account whose feature list contains that flag. Printing a
+# "go add it in Feature Manager" note is not enough: on a fresh server the flag
+# does not exist anywhere, so the icon never appears and the plugin looks
+# broken. Add it to the standard lists here.
+#
+# Feature lists are plain "name=0|1" files in /var/cpanel/features/.
+FEATURES_DIR=/var/cpanel/features
+FEATURE=pillar_security
+
+if [ -d "$FEATURES_DIR" ]; then
+    say "Enabling the $FEATURE feature flag"
+    for list in "$FEATURES_DIR/default" "$FEATURES_DIR/disabled"; do
+        [ -f "$list" ] || continue
+        if grep -q "^${FEATURE}=" "$list"; then
+            # Already present: make sure it is enabled.
+            if grep -q "^${FEATURE}=1" "$list"; then
+                say "  $list already enables $FEATURE"
+            else
+                sed -i "s/^${FEATURE}=.*/${FEATURE}=1/" "$list"
+                say "  enabled $FEATURE in $list"
+            fi
+        else
+            printf '%s=1\n' "$FEATURE" >> "$list"
+            say "  added $FEATURE to $list"
+        fi
+    done
+    # Any additional custom lists get it too, so an account is not left without
+    # the icon because it was assigned a non-default package.
+    for list in "$FEATURES_DIR"/*; do
+        [ -f "$list" ] || continue
+        case "$(basename "$list")" in
+            default|disabled) continue ;;
+        esac
+        grep -q "^${FEATURE}=" "$list" && continue
+        printf '%s=1\n' "$FEATURE" >> "$list"
+        say "  added $FEATURE to $(basename "$list")"
+    done
+else
+    say "  NOTE: $FEATURES_DIR not found; the icon needs feature $FEATURE in the account's feature list."
 fi
+
 
 # --- done ------------------------------------------------------------------
 
