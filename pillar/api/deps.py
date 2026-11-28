@@ -174,7 +174,10 @@ def build_state(settings: Settings) -> AppState:
             from pillar.waf.ml.baseline import BaselineStore
             from pillar.waf.ml.learner import BaselineLearner
 
-            store = BaselineStore(settings.resolved_ml_baseline_dir)
+            store = BaselineStore(
+                settings.resolved_ml_baseline_dir,
+                remember_exact_values=settings.ml_baseline_exact_cache,
+            )
             store.load_all()
             learner = BaselineLearner(
                 store,

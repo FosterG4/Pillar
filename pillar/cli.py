@@ -9,7 +9,7 @@ from pathlib import Path
 import typer
 
 from pillar import __version__
-from pillar.config import Mode, load_settings
+from pillar.config import Mode, Settings, load_settings
 from pillar.findings_db import FindingsDB
 from pillar.intel.cache import IntelCache
 from pillar.intel.scheduler import IntelScheduler
@@ -87,16 +87,49 @@ def token(
     raise typer.Exit(code=2)
 
 
+def _watch_roots(settings: Settings, explicit: list[Path] | None) -> list[Path]:
+    """Roots for ``pillar watch``: CLI/config roots plus the watch registry.
+
+    ``--path`` wins over ``PILLAR_WATCH_PATHS``; either is combined with the
+    roots of every non-suspended account recorded by the cPanel hooks. A
+    missing or unreadable registry must never stop the watcher, so it is
+    skipped with a logged error.
+    """
+    candidates: list[Path] = list(explicit or settings.resolved_watch_paths)
+    try:
+        # Imported lazily: pillar.api pulls in the optional FastAPI dependency.
+        from pillar.api.watch_registry import WatchRegistry
+
+        registry = WatchRegistry(settings.state_dir / "watch" / "accounts.json")
+        registry.load()
+        candidates.extend(Path(root) for root in registry.active_roots())
+    except Exception:
+        log.exception("watch registry unavailable; continuing without it")
+
+    roots: list[Path] = []
+    for root in candidates:
+        if root.is_dir() and root not in roots:
+            roots.append(root)
+    return roots
+
+
 @app.command()
 def watch(
     path: list[Path] = typer.Option(  # noqa: B008
         None,
         "--path",
         "-p",
-        help="Directory to watch (repeatable). Default: /home on POSIX.",
+        help=(
+            "Directory to watch (repeatable). Overrides PILLAR_WATCH_PATHS; "
+            "the watch registry is always included."
+        ),
     ),
-    debounce: float = typer.Option(  # noqa: B008
-        2.0, "--debounce", min=0.1, max=60.0, help="Coalesce window per file, seconds"
+    debounce: float | None = typer.Option(  # noqa: B008
+        None,
+        "--debounce",
+        min=0.1,
+        max=60.0,
+        help="Coalesce window per file, seconds (default: PILLAR_WATCH_DEBOUNCE_SECONDS)",
     ),
     mode: Mode | None = typer.Option(  # noqa: B008
         None, "--mode", help="Override policy mode for this run (detect-only|active)"
@@ -114,8 +147,9 @@ def watch(
 
     settings, cache, db, vault = _ctx()
     effective_mode = mode or settings.mode
+    effective_debounce = debounce if debounce is not None else settings.watch_debounce_seconds
 
-    roots = [p for p in (path or []) if p.is_dir()]
+    roots = _watch_roots(settings, path)
     if not roots:
         default_root = Path("/home")
         if default_root.is_dir():
@@ -176,11 +210,11 @@ def watch(
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
-    watcher = Watcher(roots, pending.put, debounce_seconds=debounce)
+    watcher = Watcher(roots, pending.put, debounce_seconds=effective_debounce)
     watcher.start()
     typer.echo(
         f"Watching {', '.join(str(r) for r in roots)} "
-        f"(debounce={debounce:.1f}s, mode={effective_mode}). Ctrl-C to stop."
+        f"(debounce={effective_debounce:.1f}s, mode={effective_mode}). Ctrl-C to stop."
     )
 
     try:
@@ -353,7 +387,7 @@ def intel_sync(
         "",
         "--only",
         help="Comma-separated feed names to sync (default: all enabled). "
-        "e.g. yaraify_rules,urlhaus_clamav,mb_batch_hourly",
+        "e.g. yaraify_rules,urlhaus_urls,mb_batch_hourly",
     ),
 ) -> None:
     """Run one sync pass across all configured feeds."""
@@ -373,7 +407,7 @@ def intel_status() -> None:
     settings, cache, _db, _vault = _ctx()
     feeds = {
         name: cache.feed_file(name)
-        for name in ("yaraify_rules", "urlhaus_clamav", "urlhaus_urls")
+        for name in ("yaraify_rules", "urlhaus_urls")
     }
     typer.echo(
         json.dumps(
@@ -443,7 +477,10 @@ def ml_status() -> None:
 
     settings, _cache, _db, _vault = _ctx()
     model = load_or_seed(settings.resolved_ml_model_path)
-    store = BaselineStore(settings.resolved_ml_baseline_dir)
+    store = BaselineStore(
+        settings.resolved_ml_baseline_dir,
+        remember_exact_values=settings.ml_baseline_exact_cache,
+    )
     store.load_all()
 
     typer.echo(
@@ -520,7 +557,11 @@ def ml_baseline(
     from pillar.waf.ml.baseline import SiteBaseline
 
     settings, _cache, _db, _vault = _ctx()
-    baseline = SiteBaseline(site, min_samples=min_samples)
+    baseline = SiteBaseline(
+        site,
+        min_samples=min_samples,
+        remember_exact_values=settings.ml_baseline_exact_cache,
+    )
     observed = 0
     for lineno, line in enumerate(corpus.read_text(encoding="utf-8").splitlines(), 1):
         line = line.strip()

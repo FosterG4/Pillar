@@ -364,13 +364,23 @@ class SiteBaseline:
     Args:
         site_id: Identifier of the site; also persisted in the JSON file.
         min_samples: Total observations required before :attr:`is_ready`.
+        remember_exact_values: Keep a bounded counter of values seen during
+            training so repeats score exactly 0. Disable to keep raw request
+            values off disk; scoring then always uses statistics.
     """
 
-    def __init__(self, site_id: str, *, min_samples: int = DEFAULT_MIN_SAMPLES) -> None:
+    def __init__(
+        self,
+        site_id: str,
+        *,
+        min_samples: int = DEFAULT_MIN_SAMPLES,
+        remember_exact_values: bool = True,
+    ) -> None:
         if min_samples < 1:
             raise ValueError("min_samples must be >= 1")
         self.site_id = site_id
         self.min_samples = min_samples
+        self.remember_exact_values = remember_exact_values
         self._params: dict[str, _ParamStats] = {}
         self._observations = 0
 
@@ -400,7 +410,8 @@ class SiteBaseline:
         stats.raw_length.update(float(len(value)))
         stats.count += 1
         self._observations += 1
-        self._remember_value(stats, value)
+        if self.remember_exact_values:
+            self._remember_value(stats, value)
 
     def observe_request(self, params: dict[str, str]) -> None:
         """Record every parameter of one request.
@@ -578,6 +589,11 @@ class SiteBaseline:
         self._params.clear()
         self._observations = 0
 
+    def forget_exact_values(self) -> None:
+        """Drop every remembered exact value, keeping the statistics."""
+        for stats in self._params.values():
+            stats.values.clear()
+
     # -- persistence -----------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
@@ -591,8 +607,18 @@ class SiteBaseline:
         }
 
     @classmethod
-    def from_dict(cls, data: Any, *, source: str = "<memory>") -> SiteBaseline:
+    def from_dict(
+        cls,
+        data: Any,
+        *,
+        source: str = "<memory>",
+        remember_exact_values: bool = True,
+    ) -> SiteBaseline:
         """Rebuild a baseline from :meth:`to_dict` output.
+
+        ``remember_exact_values=False`` also discards any exact values stored
+        by an earlier run, so a privacy-conscious configuration does not keep
+        reading old raw values from disk.
 
         Raises:
             BaselineError: If the payload is malformed or from another version.
@@ -620,7 +646,11 @@ class SiteBaseline:
             raise BaselineError(f"{source}: observations must be >= 0")
 
         raw_params = _require_mapping(mapping.get("params", {}), f"{source}: params")
-        baseline = cls(site_id, min_samples=min_samples)
+        baseline = cls(
+            site_id,
+            min_samples=min_samples,
+            remember_exact_values=remember_exact_values,
+        )
         for param, raw in raw_params.items():
             if not isinstance(param, str) or not param:
                 raise BaselineError(f"{source}: parameter names must be non-empty strings")
@@ -628,6 +658,8 @@ class SiteBaseline:
                 raw, f"{source}: params[{param!r}]"
             )
         baseline._observations = observations
+        if not remember_exact_values:
+            baseline.forget_exact_values()
         return baseline
 
     def save(self, path: str | Path) -> None:
@@ -640,7 +672,12 @@ class SiteBaseline:
         temporary.replace(target)
 
     @classmethod
-    def load(cls, path: str | Path) -> SiteBaseline:
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        remember_exact_values: bool = True,
+    ) -> SiteBaseline:
         """Read a baseline from ``path``.
 
         Raises:
@@ -655,7 +692,11 @@ class SiteBaseline:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
             raise BaselineError(f"baseline file {target} is not valid JSON: {exc}") from exc
-        return cls.from_dict(data, source=str(target))
+        return cls.from_dict(
+            data,
+            source=str(target),
+            remember_exact_values=remember_exact_values,
+        )
 
 
 class BaselineStore:
@@ -666,18 +707,31 @@ class BaselineStore:
     Args:
         directory: Default directory used by :meth:`save_all`/:meth:`load_all`.
         min_samples: Passed to baselines created by :meth:`get`.
+        remember_exact_values: Passed to every baseline; ``False`` keeps raw
+            request values out of the JSON files.
     """
 
-    def __init__(self, directory: str | Path, *, min_samples: int = DEFAULT_MIN_SAMPLES) -> None:
+    def __init__(
+        self,
+        directory: str | Path,
+        *,
+        min_samples: int = DEFAULT_MIN_SAMPLES,
+        remember_exact_values: bool = True,
+    ) -> None:
         self.directory = Path(directory)
         self.min_samples = min_samples
+        self.remember_exact_values = remember_exact_values
         self._sites: dict[str, SiteBaseline] = {}
 
     def get(self, site_id: str) -> SiteBaseline:
         """Return the baseline for ``site_id``, creating it if necessary."""
         baseline = self._sites.get(site_id)
         if baseline is None:
-            baseline = SiteBaseline(site_id, min_samples=self.min_samples)
+            baseline = SiteBaseline(
+                site_id,
+                min_samples=self.min_samples,
+                remember_exact_values=self.remember_exact_values,
+            )
             self._sites[site_id] = baseline
         return baseline
 
@@ -711,7 +765,10 @@ class BaselineStore:
             return 0
         loaded = 0
         for path in sorted(source.glob("*.json")):
-            baseline = SiteBaseline.load(path)
+            baseline = SiteBaseline.load(
+                path,
+                remember_exact_values=self.remember_exact_values,
+            )
             self._sites[baseline.site_id] = baseline
             loaded += 1
         return loaded

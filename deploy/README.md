@@ -105,6 +105,12 @@ Watcher configuration (from `/etc/pillar/pillar.env`):
 - `PILLAR_WATCH_PATHS` — colon-separated roots, default `/home`
 - `PILLAR_WATCH_DEBOUNCE_SECONDS` — per-file coalescing window, default `2.0`
 
+The roots above are combined with the **watch registry** at
+`<state_dir>/watch/accounts.json`, which the cPanel hooks update when an
+account is created, suspended or terminated. `--path` on the command line
+overrides `PILLAR_WATCH_PATHS` (the registry is still included); `--debounce`
+overrides `PILLAR_WATCH_DEBOUNCE_SECONDS`.
+
 ### The REST API
 
 `pillar/api/app.py` provides the FastAPI app. `install.sh` probes

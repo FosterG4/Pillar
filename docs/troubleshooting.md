@@ -292,8 +292,15 @@ with zero subscribed pulses returns an empty list, not a 403.
 **Symptom** — you set `PILLAR_MB_RECENT_INTERVAL_MINUTES=60` and the feed still
 syncs every 15 minutes.
 
-**Cause** — `pillar/intel/scheduler.py` does not read the interval settings.
-Each client enforces its own module-level minimum:
+**Cause** — `pillar intel sync` is run by `pillar-intel.timer`, which fires
+every 15 minutes (`OnUnitActiveSec=15min`). Each feed then checks its own
+interval from `Settings` and skips the fetch if the cache is still fresh. A
+setting *faster* than the timer cannot take effect; a setting *slower* than the
+timer only skips fetches, it does not reschedule the unit.
+
+Each setting's validation lower bound matches the feed's documented minimum.
+These module constants are the defaults used when a client is called without an
+explicit interval:
 
 | Client | Constant | Value |
 |---|---|---|
@@ -304,8 +311,8 @@ Each client enforces its own module-level minimum:
 | `UrlhausClient` | `MIN_INTERVAL` | 300 s |
 | `MalwareBazaarBatchClient` | `MIN_HOURLY_INTERVAL` / `MIN_DAILY_INTERVAL` | 3600 s / 86400 s |
 
-**Fix** — there is no setting. To slow a feed down, change the timer cadence
-instead:
+**Fix** — set the interval you want and, if it is shorter than 15 minutes,
+change the timer cadence to match:
 
 ```bash
 systemctl edit pillar-intel.timer
@@ -313,7 +320,7 @@ systemctl edit pillar-intel.timer
 
 ```ini
 [Timer]
-OnUnitActiveSec=1h
+OnUnitActiveSec=5min
 ```
 
 ```bash
@@ -325,6 +332,7 @@ systemctl restart pillar-intel.timer
 
 ```bash
 systemctl list-timers pillar-intel.timer --no-pager
+pillar intel status          # per-feed last-sync timestamps
 ```
 
 ---
@@ -943,22 +951,23 @@ systemctl show pillar-api.service -p ProtectHome -p ReadOnlyPaths
 `curl http://127.0.0.1:8410/health` works.
 
 **Cause** — the plugins default `api_url` to
-`http://127.0.0.1:8410/api/v1`, and the agent serves its routes at the root.
-Every call 404s, and the plugin renders a friendly "unreachable" banner.
+`http://127.0.0.1:8410/api/v1`. The agent strips that prefix in middleware, so
+this is only a problem when the agent is an older build or the URL is wrong in
+some other way (bad port, wrong host).
 
-**Fix**
+**Fix** — first confirm whether the prefix itself is the problem:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8410/api/v1/health
+```
+
+`200` means the prefix works. If it is `404`, upgrade the agent, or remove the
+suffix from the plugin configs:
 
 ```bash
 vi /etc/pillar/whm.conf     # api_url=http://127.0.0.1:8410
 vi /etc/pillar/user.conf    # api_url=http://127.0.0.1:8410
 vi /etc/pillar/hooks.conf   # api_url=http://127.0.0.1:8410
-```
-
-**Confirm**
-
-```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8410/api/v1/health  # 404
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8410/health         # 200
 ```
 
 ### 8.2 The token is wrong or missing
@@ -1200,32 +1209,35 @@ pillar-hooks[warning]: postwwwacct: could not register alice:
 
 **Cause** — the hooks call `POST /api/v1/watch/register`,
 `/watch/unregister`, `/watch/suspend` and `/watch/unsuspend`. The agent serves
-those routes at `/watch/*`, **not** `/api/v1/watch/*`, and the hooks default to
-the `/api/v1` base URL.
+those routes at `/watch/*` and strips `/api/v1` in middleware, so the shipped
+base URL works. A 404 therefore means an agent build that predates the
+middleware, a wrong `api_url` (host/port), or a missing bearer token.
 
-**Fix** — correct the base URL:
+**Fix** — check the route and the token, then correct the base URL only if the
+prefix genuinely fails:
 
 ```bash
-vi /etc/pillar/hooks.conf     # api_url=http://127.0.0.1:8410
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"user":"alice","roots":[]}' http://127.0.0.1:8410/api/v1/watch/register
 ```
+
+`200` means the prefix and token are fine. If it is `404`, upgrade the agent or
+remove `/api/v1` from `api_url` in `/etc/pillar/hooks.conf`.
 
 The hooks fail open either way: every script ends with `exit 0`, so account
 creation, suspension and termination all succeed even while the integration is
 inert.
 
-Note that even with the URL corrected, `pillar watch` does not read the
-registry yet — it takes its roots from `--path`. Registering an account records
-it durably but does not change what the watcher scans.
+Once the hook succeeds, `pillar watch` reads `<state_dir>/watch/accounts.json`
+on start and includes every non-suspended account's roots.
 
 **Confirm**
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' -X POST \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"user":"alice","roots":[]}' http://127.0.0.1:8410/watch/register
-# 200 → the route exists; the 404 was the /api/v1 prefix
-
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8410/watch | jq
+systemctl restart pillar-watch.service
+journalctl -u pillar-watch.service -n 20 --no-pager
 ```
 
 ---

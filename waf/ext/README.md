@@ -95,6 +95,8 @@ Restart the FPM pool for the affected accounts:
 |---|---|---|---|
 | `pillar_waf.mode` | `monitor` | `PHP_INI_ALL` | `monitor` logs only; `block` returns 403 on high-severity hits |
 | `pillar_waf.rules_path` | *(empty)* | `PHP_INI_ALL` | Path to the rules file. Empty = no rules, fail-open |
+| `pillar_waf.ml_enabled` | `1` | `PHP_INI_ALL` | Whether ML scoring is switched on |
+| `pillar_waf.ml_block` | `1` | `PHP_INI_ALL` | Whether an ML `block` verdict may block (still requires `mode=block`) |
 
 `PHP_INI_ALL` is deliberate: it lets the sensor (and the test suite) switch
 modes at runtime with `ini_set()`.

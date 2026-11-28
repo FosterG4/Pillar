@@ -231,6 +231,32 @@ def test_exact_value_cache_is_bounded() -> None:
     assert len(baseline._params["q"].values) <= MAX_EXACT_VALUES
 
 
+def test_exact_value_cache_can_be_disabled() -> None:
+    baseline = SiteBaseline("site", min_samples=1, remember_exact_values=False)
+    for value in _benign_values(30):
+        baseline.observe("q", value)
+
+    assert baseline._params["q"].values == {}
+    result = baseline.score("q", _benign_values(30)[0])
+    assert not any(r.startswith("exact value observed") for r in result.reasons)
+
+
+def test_disabled_store_drops_saved_values_on_load(tmp_path: Path) -> None:
+    writer = BaselineStore(tmp_path)
+    trained = writer.get("site")
+    for value in _benign_values(30):
+        trained.observe("q", value)
+    assert trained._params["q"].values
+    writer.save_all()
+
+    reader = BaselineStore(tmp_path, remember_exact_values=False)
+    assert reader.load_all() == 1
+
+    loaded = reader.get("site")
+    assert loaded._params["q"].values == {}
+    assert loaded.stats()["observations"] == 30
+
+
 # -- persistence ---------------------------------------------------------
 
 

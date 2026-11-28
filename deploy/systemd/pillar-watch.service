@@ -15,7 +15,9 @@ WorkingDirectory=/var/lib/pillar
 # `pillar watch` drives Watcher + Scanner + PolicyEngine. It marshals watcher
 # callbacks through a queue onto the main thread because the SQLite handles are
 # thread-bound.
-ExecStart=/opt/pillar/venv/bin/pillar watch --path /home
+# Roots come from PILLAR_WATCH_PATHS (default /home) plus the watch registry
+# that the cPanel hooks maintain at <state_dir>/watch/accounts.json.
+ExecStart=/opt/pillar/venv/bin/pillar watch
 Restart=on-failure
 RestartSec=10
 

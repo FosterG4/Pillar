@@ -417,15 +417,10 @@ Mitigations available to you, none of which Pillar implements:
 |---|---|
 | The API token is a single shared secret | No per-consumer revocation; rotation touches four files |
 | No rate limiting on the API | A local process can hammer `/waf/inspect` |
-| `waf_events` is never written | No server-side WAF audit trail; only the sensor's file log |
-| The agent's detector loads no rule pack | `/waf/inspect` is ML-only; rule blocking happens in the sensor and the extension |
-| `/waf/observe` overwrites a baseline | An attacker with the token can reset a site's baseline |
-| The ML exact-value cache stores raw values | Up to 200 distinct values per parameter, per site |
+| `waf_events` rows are fire-and-forget | A failed insert returns `200 {"recorded": false}`; the sensor keeps no copy |
+| `/waf/observe` accepts operator-supplied values | An attacker with the token can poison a site's baseline over time |
+| The ML exact-value cache stores raw values by default | Up to 200 distinct values per parameter, per site; set `PILLAR_ML_BASELINE_EXACT_CACHE=false` to disable |
 | `chmod 000` is best effort | On a filesystem that ignores it, the vault relies on directory permissions alone |
-| Restore does not restore the mode | A restored file is unreadable until `chmod` |
-| The hooks' `/watch/*` endpoints are at the root, not `/api/v1` | Account lifecycle integration is inert until `api_url` is corrected |
-| `pillar watch` does not read the watch registry | Registering or suspending an account does not change what is scanned |
-| The plugins default to `/api/v1` | Every plugin call 404s until the base URL is corrected |
 | No integrity check on the agent | A root attacker can replace it silently |
 
 ---

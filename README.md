@@ -2,12 +2,14 @@
 
 Antimalware and WAF platform for cPanel hosting servers. Detects and remediates
 website malware using free crowd-sourced threat intelligence (MalwareBazaar,
-AlienVault OTX) plus YARA rules and behavior heuristics, with a PHP-based WAF
-sensor for runtime protection.
+AlienVault OTX, YARAify, URLhaus) plus YARA rules, behaviour heuristics and two
+machine-learning models, with in-process PHP request blocking.
 
-> **Status**: Phases 0–7 complete (scaffold, intel pipeline, scanner,
-> remediation, WAF, ML detection, REST API, cPanel/WHM plugins, packaging).
-> See `docs/` for the roadmap.
+> **Status**: all phases complete — scaffold, intel pipeline, scanner,
+> remediation, WAF (PHP sensor + C extension), ML detection, REST API,
+> cPanel/WHM plugins, Standardized Hooks, packaging, docs, integration tests.
+>
+> **Gate**: 460 tests (362 unit + 98 Docker integration), ruff clean, mypy clean.
 
 **New here? Read [docs/how-it-works.md](docs/how-it-works.md)** — it explains
 what Pillar does, where its threat data comes from, and how every component fits
@@ -20,17 +22,25 @@ together.
 | Intel sync (MalwareBazaar + OTX) | `pillar/intel/` | ✅ working |
 | Intel sync (YARAify + URLhaus + MB batches) | `pillar/intel/` | ✅ working |
 | Scanner (hash + YARA + heuristics) | `pillar/scanner/` | ✅ working |
+| Real-time watcher | `pillar/scanner/watcher.py` | ✅ working |
 | Quarantine vault | `pillar/remediation/` | ✅ working |
+| Injection cleaner | `pillar/remediation/cleaner.py` | ✅ working |
+| WordPress remediation | `pillar/remediation/wordpress.py` | ✅ working |
+| Cron / process remediation | `pillar/remediation/process.py` | ✅ working |
+| Policy engine | `pillar/remediation/policy.py` | ✅ working |
 | Findings DB | `pillar/findings_db.py` | ✅ working |
 | CLI | `pillar/cli.py` | ✅ working |
-| WAF rule engine | `pillar/waf/` | ✅ working |
+| WAF rule engine | `pillar/waf/rules.py` | ✅ working |
 | WAF PHP sensor (Phase 4A) | `waf/php-sensor/` | ✅ working |
 | WAF C extension (Phase 4B) | `waf/ext/` | ✅ working |
 | ML detection (Phase 7) | `pillar/waf/ml/` | ✅ working |
 | REST API | `pillar/api/` | ✅ working |
+| Watch registry | `pillar/api/watch_registry.py` | ✅ working |
 | WHM admin plugin | `cpanel/whm-plugin/` | ✅ working |
 | cPanel user plugin | `cpanel/user-plugin/` | ✅ working |
+| Standardized Hooks | `cpanel/hooks/` | ✅ working |
 | Packaging (systemd, RPM, DEB) | `deploy/` | ✅ working |
+| Integration tests | `tests/integration/` | ✅ working |
 
 ## Install (dev)
 
@@ -41,12 +51,15 @@ python -m venv .venv
 copy .env.example .env   # then fill in your keys
 ```
 
+For a production cPanel server see [docs/install.md](docs/install.md).
+
 ## Configure
 
 Copy `.env.example` to `.env` and set:
 
 - `PILLAR_MALWAREBAZAAR_AUTH_KEY` — free key from https://auth.abuse.ch/
 - `PILLAR_OTX_API_KEY` — free key from https://otx.alienvault.com/
+- `PILLAR_API_TOKEN` — generate with `pillar token create`
 
 Keys are secrets: they are never logged (automatic redaction) and `.env` is
 gitignored.
@@ -54,24 +67,31 @@ gitignored.
 ## Usage
 
 ```bash
-# Sync threat intel feeds (respects abuse.ch fetch limits)
-pillar intel sync
+# Threat intel
+pillar intel sync                              # all enabled feeds
+pillar intel sync --only yaraify_rules         # one feed
+pillar intel status                            # feed state + artifacts
 
-# Sync only specific feeds
-pillar intel sync --only yaraify_rules,urlhaus_clamav
+# Scanning
+pillar scan /home/alice/public_html            # detect-only
+pillar scan /home/alice/public_html --quarantine
+pillar scan /home/alice/public_html --mode active --owner alice
 
-# Show feed status, downloaded artifacts and cache counts
-pillar intel status
+# Real-time protection
+pillar watch --path /home --debounce 2.0
 
-# Scan a directory (detect-only)
-pillar scan C:\websites\site1
-
-# Scan and quarantine malicious files
-pillar scan C:\websites\site1 --quarantine
-
-# Quarantine management
+# Quarantine
 pillar quarantine list
 pillar quarantine restore <record-id>
+
+# Remediation
+pillar remediate cron
+pillar remediate processes
+pillar remediate wordpress --apply
+
+# API token
+pillar token create
+pillar token show
 ```
 
 ## Machine-learning detection
@@ -95,6 +115,9 @@ pillar waf ml train corpus.jsonl --epochs 50
 pillar waf ml baseline shop.example.com benign.jsonl
 ```
 
+Live learning can fold allowed traffic into baselines automatically
+(`PILLAR_ML_LEARN_ENABLED=true`). It never learns from a blocked request.
+
 See [docs/ml-model.md](docs/ml-model.md) for the feature set, scoring formulas,
 thresholds, rollout procedure and privacy stance.
 
@@ -105,10 +128,7 @@ Every endpoint except `/health` requires a bearer token, and the app **refuses
 to start** without one.
 
 ```bash
-# Generate a token
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-
-# Run it
+pillar token create
 uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410
 ```
 
@@ -116,34 +136,45 @@ uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410
 |---|---|---|
 | GET | `/health` | Liveness (no auth) |
 | GET | `/status` | Findings, intel and ML status |
-| POST | `/scan` | Scan a file or directory |
+| POST | `/scan` | Scan a file or directory (persists findings) |
 | GET | `/findings` | Recent findings |
 | GET | `/quarantine` | Quarantined files |
 | POST | `/quarantine/{id}/restore` | Restore a file |
 | GET | `/intel` | Feed sync state and artifacts |
 | GET | `/waf/events` | Recent WAF events |
+| POST | `/waf/event` | Record one WAF event (sensor) |
 | POST | `/waf/inspect` | Score a request (rules + both ML models) |
 | POST | `/waf/observe` | Feed a benign request into a site baseline |
 | GET | `/ml/status` | Model metadata and thresholds |
+| GET | `/watch` | Accounts the watcher covers |
+| POST | `/watch/register` | Register an account's roots (hook) |
+| POST | `/watch/unregister` | Drop an account (hook) |
+| POST | `/watch/suspend` | Stop watching a suspended account |
+| POST | `/watch/unsuspend` | Resume watching |
 
 OpenAPI docs at `/docs`. `POST /scan` rejects any path outside
 `PILLAR_API_SCAN_ROOTS` (default `/home:/var/www:/tmp`), including symlinks that
 escape the root.
 
-## cPanel / WHM plugins
+## cPanel / WHM integration
 
 | Plugin | Path | Audience |
 |---|---|---|
 | WHM admin | `cpanel/whm-plugin/` | Hosting admin: all findings, quarantine browser, feed health, ML status |
 | cPanel user | `cpanel/user-plugin/` | Customer: their own findings, quarantine, WAF blocks |
+| Standardized Hooks | `cpanel/hooks/` | Account create/terminate/suspend/rename |
 
-Both are Perl CGI plugins using `Cpanel::Template` with a built-in fallback
+The plugins are Perl CGI using `Cpanel::Template` with a built-in fallback
 renderer. Install with `sh install.sh` as root, then set the API token in
 `/etc/pillar/whm.conf` or `/etc/pillar/user.conf`.
 
 The user plugin enforces account scoping **client-side** as well as relying on
 the agent's filtering: `assert_own_path()` rejects traversal, NUL/newline
 injection and symlinks that escape `/home/<user>/`.
+
+The hooks register an account's web roots on creation and drop them on
+termination. **A hook can never fail a cPanel operation**: four layers of
+containment, a 3 s timeout, and an unconditional `exit 0`.
 
 ## Deployment
 
@@ -181,18 +212,78 @@ skipped (bisected out) rather than disabling YARA entirely.
 MalwareBazaar batches are **hash-only**: samples are streamed through SHA-256
 and discarded, never written to disk or unpacked.
 
+## Testing
+
+```bash
+# Unit tests
+.venv\Scripts\python.exe -m pytest
+
+# Docker integration tests (98 assertions against a real stack)
+.venv\Scripts\python.exe -m pytest tests/integration -v
+
+# Lint and types
+.venv\Scripts\python.exe -m ruff check .
+.venv\Scripts\python.exe -m mypy pillar
+
+# WAF PHP sensor (32 cases, PHP 8.1-8.4)
+docker run --rm -v %CD%/waf/php-sensor:/src -w /src php:8.3-cli php test-sensor.php
+
+# WAF C extension (11 phpt cases, PHP 8.1-8.4)
+# see waf/ext/README.md for the build command
+
+# Perl plugins
+perl cpanel/whm-plugin/tests/test_pillar_pm.pl
+perl cpanel/user-plugin/tests/test_pillar_user_pm.pl
+perl cpanel/hooks/tests/test_pillar_hooks.pl
+
+# Deploy scripts
+sh deploy/tests/test_deploy.sh
+```
+
 ## Legal / fair use
 
 abuse.ch data (MalwareBazaar, URLhaus, YARAify) is free under the
 [Fair Use Principles](https://abuse.ch/terms-of-use/#principles):
 not-for-profit use within query/export limits; commercial use of MalwareBazaar,
-URLhaus and ThreatFox may require a Spamhaus subscription; abuse.ch data must
-not be used for AI training without written consent. Fetch intervals are
+URLhaus and ThreatFox may require a Spamhaus subscription; **abuse.ch data must
+not be used for AI training without written consent**. Fetch intervals are
 enforced client-side (recent ≥ 5 min, full ≥ 1 h, YARAify ≥ 5 min).
+
+Pillar's ML never trains on abuse.ch data: the seed model uses an embedded
+hand-written corpus, and per-site baselines learn only from that site's own
+traffic. See
+[docs/how-it-works.md § 3.5.1](docs/how-it-works.md#351-using-abusech-data-for-ai-training--the-consent-requirement)
+for what is permitted and how to request consent.
 
 ## Safety
 
 - Real malware samples are **never** committed to this repo. CI uses EICAR and
   synthetic samples only.
 - Quarantined files are stored outside the repo with `chmod 000` and full
-  metadata for rollback.
+  metadata for rollback. Restore puts the original mode back.
+- Pillar never uploads a customer file, URL, hash or request to any third party.
+  The feeds are pull-only; there is no telemetry.
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [how-it-works.md](docs/how-it-works.md) | **Start here** — the whole system end to end |
+| [install.md](docs/install.md) | Step-by-step install on a cPanel server |
+| [admin-guide.md](docs/admin-guide.md) | Day-to-day operation and tuning |
+| [api.md](docs/api.md) | Every REST endpoint |
+| [ml-model.md](docs/ml-model.md) | The two ML models in depth |
+| [security-model.md](docs/security-model.md) | Threat model and controls |
+| [troubleshooting.md](docs/troubleshooting.md) | Symptom → cause → fix |
+| [AGENTS.md](AGENTS.md) | Multi-agent development workflow |
+| [waf/php-sensor/README.md](waf/php-sensor/README.md) | PHP sensor install and config |
+| [waf/ext/README.md](waf/ext/README.md) | C extension build and API |
+| [cpanel/whm-plugin/README.md](cpanel/whm-plugin/README.md) | WHM admin plugin |
+| [cpanel/user-plugin/README.md](cpanel/user-plugin/README.md) | cPanel user plugin |
+| [cpanel/hooks/README.md](cpanel/hooks/README.md) | Standardized Hooks |
+| [deploy/README.md](deploy/README.md) | systemd, RPM, DEB, installer |
+| [tests/integration/README.md](tests/integration/README.md) | Docker integration tests |
+
+## License
+
+Apache-2.0

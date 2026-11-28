@@ -146,20 +146,20 @@ is `None`, the resolved path is shown.
 | `PILLAR_MB_FULL_INTERVAL_HOURS` | int | `24` | `>= 1` | MalwareBazaar `full.csv` cadence. |
 | `PILLAR_OTX_INTERVAL_MINUTES` | int | `60` | `>= 10` | OTX pulse sync cadence. |
 
-> **Honest note.** These three settings are validated and stored, but
-> `pillar/intel/scheduler.py` does **not** read them. Each client enforces its
-> own module-level minimum instead (`MIN_RECENT_INTERVAL = 300`,
-> `MIN_FULL_INTERVAL = 3600`, OTX `min_interval=600`). Changing them has no
-> effect today. See [troubleshooting.md](troubleshooting.md#25-intel-cadence-settings-have-no-effect).
+> `pillar/intel/scheduler.py` passes these values to each client as its fetch
+> interval. The lower bounds above match the clients' module-level minimums, so
+> a configured cadence is never faster than the feed permits. A cached feed
+> older than its interval is skipped; see
+> [troubleshooting.md](troubleshooting.md#25-intel-cadence-settings-have-no-effect).
 
 #### Additional abuse.ch feeds
 
 | Variable | Type | Default | Meaning |
 |---|---|---|---|
 | `PILLAR_YARAIFY_ENABLED` | bool | `true` | Download the YARAify/YARAhub public rule pack. No key needed. |
-| `PILLAR_YARAIFY_INTERVAL_MINUTES` | int | `60` | `>= 5`. Same caveat as above — the client uses `MIN_INTERVAL = 300`. |
+| `PILLAR_YARAIFY_INTERVAL_MINUTES` | int | `60` | `>= 5`. Passed to the client as its fetch interval. |
 | `PILLAR_URLHAUS_ENABLED` | bool | `true` | Download the URLhaus ClamAV DB and URL list. Requires the abuse.ch key. |
-| `PILLAR_URLHAUS_INTERVAL_MINUTES` | int | `15` | `>= 5`. Same caveat — the client uses `MIN_INTERVAL = 300`. |
+| `PILLAR_URLHAUS_INTERVAL_MINUTES` | int | `15` | `>= 5`. Passed to the client as its fetch interval. |
 | `PILLAR_MB_BATCHES_ENABLED` | bool | `false` | Download MalwareBazaar hourly/daily sample batches and derive hashes. Samples are never written to disk. |
 | `PILLAR_MB_BATCHES_KIND` | `hourly` \| `daily` | `hourly` | Which batch cadence to follow. |
 
@@ -178,6 +178,7 @@ is `None`, the resolved path is shown.
 | `PILLAR_ML_LEARN_ENABLED` | bool | `false` | Learn per-site baselines from live traffic. Only **allowed** requests are sampled. |
 | `PILLAR_ML_LEARN_SAMPLE_RATE` | float | `0.1` | Fraction of allowed requests to learn from (`0.0`–`1.0`). |
 | `PILLAR_ML_LEARN_FLUSH_SECONDS` | int | `60` | How often accumulated observations are written (`5`–`3600`). |
+| `PILLAR_ML_BASELINE_EXACT_CACHE` | bool | `true` | Remember up to 200 exact values per parameter so repeats score 0. Set `false` to keep raw request values off disk; existing values are dropped on load and repeats score statistically. |
 
 See [`docs/ml-model.md`](ml-model.md) for the feature set, scoring formulas and
 rollout procedure.
@@ -208,6 +209,18 @@ rollout procedure.
 > `PILLAR_API_PORT` are read by `Settings` but the unit does not use them. To
 > change the bind address, edit the unit (and do not bind `0.0.0.0`).
 
+#### Real-time watcher
+
+| Variable | Type | Default | Meaning |
+|---|---|---|---|
+| `PILLAR_WATCH_PATHS` | str | *(empty → `/home`)* | `:`-separated roots for `pillar watch`. Combined with the watch registry; `--path` overrides this list. |
+| `PILLAR_WATCH_DEBOUNCE_SECONDS` | float | `2.0` | Per-file coalescing window (`0.1`–`60.0`). `--debounce` overrides it. |
+
+The watch registry at `<state_dir>/watch/accounts.json` is maintained by the
+cPanel hooks (`/watch/register`, `/watch/suspend`, …). `pillar watch` includes
+every non-suspended account's roots on each start, so suspending an account
+removes its files from coverage on the next watcher restart or service reload.
+
 #### Read outside `Settings`
 
 Two variables are read directly from the process environment, not through
@@ -220,18 +233,6 @@ Two variables are read directly from the process environment, not through
 
 Because the units use `EnvironmentFile=-/etc/pillar/pillar.env`, adding
 `PILLAR_API_SCAN_ROOTS=/home` to that file does reach the API process.
-
-#### Documented but not read
-
-`deploy/config/pillar.env.example` also lists two watcher variables:
-
-| Variable | Documented default | Reality |
-|---|---|---|
-| `PILLAR_WATCH_PATHS` | `/home` | **Not read by any code.** `pillar watch` takes its roots from `--path` (default `/home`). |
-| `PILLAR_WATCH_DEBOUNCE_SECONDS` | `2.0` | **Not read by any code.** `pillar watch` takes it from `--debounce` (default `2.0`). |
-
-Setting them has no effect. Use the CLI flags, or edit
-`pillar-watch.service`'s `ExecStart`.
 
 ### 3.3 A complete server env file
 
@@ -249,6 +250,10 @@ PILLAR_MB_RECENT_INTERVAL_MINUTES=15
 PILLAR_MB_FULL_INTERVAL_HOURS=24
 PILLAR_OTX_INTERVAL_MINUTES=60
 
+# Watcher: roots and coalescing window (also: the watch registry)
+PILLAR_WATCH_PATHS=/home
+PILLAR_WATCH_DEBOUNCE_SECONDS=2.0
+
 PILLAR_YARAIFY_ENABLED=true
 PILLAR_YARAIFY_INTERVAL_MINUTES=60
 PILLAR_URLHAUS_ENABLED=true
@@ -265,6 +270,7 @@ PILLAR_ML_REQUIRE_AGREEMENT=false
 PILLAR_ML_LEARN_ENABLED=false
 PILLAR_ML_LEARN_SAMPLE_RATE=0.1
 PILLAR_ML_LEARN_FLUSH_SECONDS=60
+PILLAR_ML_BASELINE_EXACT_CACHE=true
 
 PILLAR_MAX_FILE_SIZE_MB=20
 PILLAR_HEURISTICS_ENABLED=true
@@ -363,7 +369,7 @@ What it does, in order:
 | `pillar-intel.service` | `/opt/pillar/venv/bin/pillar intel sync` | `Type=oneshot`, `TimeoutStartSec=1800` |
 | `pillar-intel.timer` | — | `OnBootSec=5min`, `OnUnitActiveSec=15min`, `RandomizedDelaySec=60`, `Persistent=true` |
 | `pillar-api.service` | `/opt/pillar/venv/bin/uvicorn pillar.api.app:app --host 127.0.0.1 --port 8410` | Loopback only. `Restart=on-failure`, `RestartSec=5` |
-| `pillar-watch.service` | `/opt/pillar/venv/bin/pillar watch --path /home` | `Restart=on-failure`, `RestartSec=10`, `ReadOnlyPaths=/home` |
+| `pillar-watch.service` | `/opt/pillar/venv/bin/pillar watch` | Roots from `PILLAR_WATCH_PATHS` + the watch registry. `Restart=on-failure`, `RestartSec=10`, `ReadOnlyPaths=/home` |
 
 All three services run as `pillar:pillar` with the hardening set documented in
 [`deploy/README.md`](../deploy/README.md#hardening) and analysed in
@@ -735,21 +741,22 @@ vi /etc/pillar/user.conf     # api_token=<the value from step 4>
 Finally make sure the account's feature list includes `pillar_security`
 (WHM → Packages → Feature Manager), or the icon will not appear.
 
-### 10.3 The `/api/v1` base-URL mismatch
+### 10.3 The `/api/v1` base URL
 
 Both plugins default `api_url` to `http://127.0.0.1:8410/api/v1`, and the agent
-serves its routes at the root (`/health`, `/findings`, …). With the shipped
-defaults every plugin call returns 404 and the UI shows "agent unreachable".
+serves its routes at the root (`/health`, `/findings`, …). An HTTP middleware
+strips the `/api/v1` prefix (for both `path` and `raw_path`), so the defaults
+work unchanged; `http://127.0.0.1:8410` also works.
 
-Until the agent grows a `/api/v1` prefix (or the plugins drop it), set the base
-URL explicitly in both config files:
+If a plugin still reports 404, the agent predates the middleware — upgrade it,
+or set the base URL explicitly in both config files:
 
 ```ini
 api_url=http://127.0.0.1:8410
 ```
 
 The same applies to `/etc/pillar/hooks.conf`. See
-[api.md](api.md#base-url-and-the-apiv1-mismatch).
+[api.md](api.md#base-url-and-the-apiv1-prefix).
 
 ### 10.4 Verify
 
@@ -797,17 +804,16 @@ The six events are `postwwwacct`, `prekillacct`, `postkillacct`,
 `postsuspendacct`, `postunsuspendacct`, `postmodifyacct`.
 
 > **Known gap.** The hooks call `POST /api/v1/watch/register`,
-> `/watch/unregister`, `/watch/suspend` and `/watch/unsuspend`. The agent
-> **does** serve those four routes, but at `/watch/*` — not `/api/v1/watch/*`.
-> With the shipped `/api/v1` base URL every call 404s, the hooks log a warning,
-> and the cPanel operation still succeeds (every hook ends with `exit 0`), but
-> no account is registered. Set `api_url=http://127.0.0.1:8410` in
+> `/watch/unregister`, `/watch/suspend` and `/watch/unsuspend`. The agent strips
+> the `/api/v1` prefix in middleware, so the shipped default
+> `api_url=http://127.0.0.1:8410/api/v1` works. If the log shows a 404, the agent
+> is an older build; upgrade or set `api_url=http://127.0.0.1:8410` in
 > `/etc/pillar/hooks.conf`. See
 > [troubleshooting.md](troubleshooting.md#10-hooks-log-404-watchregister).
 >
-> Even with the URL corrected, `pillar watch` does not yet read the registry —
-> it still takes its roots from `--path`. The registry is the durable record;
-> wiring it into the watcher is the remaining step.
+> The registry is read by `pillar watch` on every start (and whenever the
+> service restarts), so registering an account adds its roots to the scan set
+> and suspending one removes them.
 
 ### Verify
 
@@ -817,8 +823,8 @@ perl -c /usr/local/cpanel/3rdparty/pillar/lib/PillarHooks.pm
 tail -n 20 /var/log/pillar/hooks.log
 ```
 
-Expected: `syntax OK`, the script exits 0, and the log shows either
-`registered alice (N roots)` or a warning naming the 404.
+Expected: `syntax OK`, the script exits 0, and the log shows
+`registered alice (N roots)`.
 
 ---
 

@@ -1015,13 +1015,19 @@ This is defence in depth, not a substitute for the agent's own checks. See
 ### Suspending an account
 
 The hooks call `POST /api/v1/watch/suspend`, which the agent serves at
-`/watch/suspend`. With the shipped `/api/v1` base URL the call 404s; correct
-`api_url` in `/etc/pillar/hooks.conf` first.
+`/watch/suspend` (the `/api/v1` prefix is stripped in middleware).
 
-Even then, `pillar watch` does not read the watch registry — it takes its roots
-from `--path` (default `/home`). So suspending an account records the state but
-does not stop the watcher from scanning its files. If that matters, narrow the
-watcher's `--path` list or stop `pillar-watch.service` for the duration.
+`pillar watch` reads the watch registry on start and includes only
+non-suspended accounts' roots. Suspending an account therefore records the
+state immediately, and removes its files from coverage when the watcher next
+starts:
+
+```bash
+systemctl restart pillar-watch.service   # pick up the new registry state
+```
+
+A suspension does not interrupt an already-running watcher mid-scan; restart
+the unit (or the whole `pillar.target`) when immediate effect matters.
 
 ```bash
 # what the registry knows
@@ -1037,7 +1043,7 @@ Every command in `pillar/cli.py`.
 | Command | Arguments / options | Purpose |
 |---|---|---|
 | `pillar version` | — | Print `pillar 0.1.0` |
-| `pillar watch` | `--path/-p` (repeatable), `--debounce` (0.1–60.0, default 2.0), `--mode` | Real-time scanning until SIGINT/SIGTERM |
+| `pillar watch` | `--path/-p` (repeatable, overrides `PILLAR_WATCH_PATHS`), `--debounce` (0.1–60.0, overrides `PILLAR_WATCH_DEBOUNCE_SECONDS`), `--mode` | Real-time scanning of the given roots plus the watch registry, until SIGINT/SIGTERM |
 | `pillar scan PATH` | `--mode`, `--owner` | Scan a file or tree and apply policy |
 | `pillar intel sync` | `--only` (comma-separated feed names) | One sync pass across all enabled feeds |
 | `pillar intel status` | — | Feed sync state, artifacts, cache counts |

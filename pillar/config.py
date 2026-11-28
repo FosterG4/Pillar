@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     quarantine_dir: Path | None = None
     db_path: Path | None = None
 
+    # --- Real-time watcher ---
+    #: ``os.pathsep``-separated roots for ``pillar watch``. Empty means the
+    #: watch registry (registered cPanel accounts) and then ``/home``.
+    watch_paths: str = ""
+    watch_debounce_seconds: float = Field(default=2.0, ge=0.1, le=60.0)
+
     # --- Intel sync cadence ---
     mb_recent_interval_minutes: int = Field(default=15, ge=5)
     mb_full_interval_hours: int = Field(default=24, ge=1)
@@ -63,6 +69,10 @@ class Settings(BaseSettings):
     ml_learn_enabled: bool = False
     ml_learn_sample_rate: float = Field(default=0.1, ge=0.0, le=1.0)
     ml_learn_flush_seconds: int = Field(default=60, ge=5, le=3600)
+    #: Remember exact parameter values in per-site baselines (so repeats score
+    #: 0). Disable to keep raw request values off disk; repeats then fall back
+    #: to statistical scoring.
+    ml_baseline_exact_cache: bool = True
 
     # --- Scanner ---
     max_file_size_mb: int = Field(default=20, ge=1)
@@ -83,6 +93,13 @@ class Settings(BaseSettings):
     @property
     def resolved_db_path(self) -> Path:
         return self.db_path or (self.state_dir / "pillar.db")
+
+    @property
+    def resolved_watch_paths(self) -> list[Path]:
+        raw = self.watch_paths.strip()
+        if not raw:
+            return []
+        return [Path(part) for part in raw.split(os.pathsep) if part.strip()]
 
     @property
     def resolved_yara_rules_dir(self) -> Path:

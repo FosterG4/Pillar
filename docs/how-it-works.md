@@ -558,7 +558,7 @@ Three systemd units:
 |---|---|
 | `pillar-intel.timer` → `pillar-intel.service` | `pillar intel sync` every 15 min |
 | `pillar-api.service` | `uvicorn pillar.api.app:app` on loopback |
-| `pillar-watch.service` | `pillar watch --path /home` |
+| `pillar-watch.service` | `pillar watch` (roots from `PILLAR_WATCH_PATHS` + the watch registry) |
 
 All run as the `pillar` user with hardening: `ProtectSystem=strict`,
 `NoNewPrivileges`, `PrivateTmp`, `SystemCallFilter=@system-service`,

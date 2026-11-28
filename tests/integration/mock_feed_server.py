@@ -105,7 +105,16 @@ class FeedHandler(BaseHTTPRequestHandler):
             self._send_json({"requests": self.server.requests}, head_only)  # type: ignore[attr-defined]
             return
 
-        route = ROUTES.get(Path(path).name)
+        # Both MalwareBazaar and URLhaus export a file called recent.csv, and the
+        # real clients use the same path shape (/v2/files/exports/<key>/...).
+        # The only distinguishing signal is the Host header, which the compose
+        # network aliases to the real abuse.ch hostnames.
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        route = None
+        if host.startswith("urlhaus") and Path(path).name == "recent.csv":
+            route = ("urlhaus_recent.csv", "text/csv; charset=utf-8")
+        if route is None:
+            route = ROUTES.get(Path(path).name)
         if route is None:
             self._send(
                 HTTPStatus.NOT_FOUND,

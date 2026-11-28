@@ -86,10 +86,10 @@ Bearer auth via the `Authorization` header. The token is **never** placed in a
 URL, so it cannot leak through a proxy log or an error message that quotes the
 request URL.
 
-> **Note:** these four `/watch/*` endpoints are the contract this component was
-> written against. They are not present in `pillar/api/app.py` as of this
-> writing — the agent side must implement them. If the agent returns 404, the
-> hooks log a warning and the cPanel operation still succeeds.
+> **Note:** these four `/watch/*` endpoints are implemented in
+> `pillar/api/app.py` and backed by `pillar/api/watch_registry.py`. If the agent
+> is unreachable or returns 404, the hooks log a warning and the cPanel
+> operation still succeeds.
 
 ## How a hook failure is prevented from breaking cPanel
 

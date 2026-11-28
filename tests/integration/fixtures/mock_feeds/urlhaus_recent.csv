@@ -1,0 +1,9 @@
+################################################################
+# abuse.ch URLhaus Database Dump (CSV - recent URLs only)      #
+# Pillar integration mock feed.                                #
+# RFC 5737 / RFC 2606 documentation addresses only.            #
+# Nothing here is routable.                                    #
+################################################################
+"1","2026-11-27 19:48:06","http://198.51.100.7/payload/mock-dropper.exe","online","2026-11-27 19:48:06","malware_download","None","https://urlhaus.abuse.ch/url/1/","pillar-mock"
+"2","2026-11-27 19:47:27","http://203.0.113.42/gate.php","online","2026-11-27 19:47:27","malware_download","None","https://urlhaus.abuse.ch/url/2/","pillar-mock"
+"3","2026-11-27 19:47:07","https://malware.example.invalid/panel/login.php","offline","2026-11-27 19:47:07","malware_download","None","https://urlhaus.abuse.ch/url/3/","pillar-mock"

@@ -96,7 +96,6 @@ class TestFeedSync:
         results = _sync_results(synced_intel)
         assert results["mb_recent"] > 0, results
         assert results["mb_full"] > 0, results
-        assert results["urlhaus_clamav"] > 0, results
         assert results["urlhaus_urls"] > 0, results
         assert results["yaraify_rules"] >= 0, results
 
@@ -135,14 +134,13 @@ class TestFeedSync:
     def test_the_urlhaus_artifacts_are_written(self, stack, synced_intel):
         status = _intel_status(stack)
         feeds = status["feed_files"]
-        assert feeds["urlhaus_clamav"]["items"] == 2
         assert feeds["urlhaus_urls"]["items"] == 3
-        assert feeds["urlhaus_clamav"]["sha256"]
-        assert feeds["urlhaus_clamav"]["size"] > 0
+        assert feeds["urlhaus_urls"]["sha256"]
+        assert feeds["urlhaus_urls"]["size"] > 0
 
     def test_the_sync_state_records_every_feed(self, stack, synced_intel):
         status = _intel_status(stack)
-        for feed in ("malwarebazaar_recent", "malwarebazaar_full", "urlhaus_clamav", "urlhaus_urls"):
+        for feed in ("malwarebazaar_recent", "malwarebazaar_full", "urlhaus_urls"):
             assert feed in status["sync_state"], status["sync_state"]
             last_sync, items = status["sync_state"][feed]
             assert last_sync > 0
@@ -153,7 +151,7 @@ class TestFeedSync:
             body = client.get("/intel").json()
         assert body["counts"].get("malwarebazaar", 0) > 0
         assert body["sync_state"], body
-        assert {item["feed"] for item in body["feed_files"]} >= {"urlhaus_clamav", "urlhaus_urls"}
+        assert {item["feed"] for item in body["feed_files"]} >= {"urlhaus_urls"}
 
 
 class TestDetectionByHash:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from functools import partial
 
 import httpx
 
@@ -58,15 +59,54 @@ class IntelScheduler:
         """Build the (name, callable) list for the enabled feeds."""
         jobs: list[tuple[str, object]] = []
         if self.mb is not None:
-            jobs.append(("mb_recent", self.mb.sync_recent))
-            jobs.append(("mb_full", self.mb.sync_full))
+            jobs.append(
+                (
+                    "mb_recent",
+                    partial(
+                        self.mb.sync_recent,
+                        min_interval=self.settings.mb_recent_interval_minutes * 60,
+                    ),
+                )
+            )
+            jobs.append(
+                (
+                    "mb_full",
+                    partial(
+                        self.mb.sync_full,
+                        min_interval=self.settings.mb_full_interval_hours * 3600,
+                    ),
+                )
+            )
         if self.otx is not None:
-            jobs.append(("otx", self.otx.sync_subscribed_pulses))
+            jobs.append(
+                (
+                    "otx",
+                    partial(
+                        self.otx.sync_subscribed_pulses,
+                        min_interval=self.settings.otx_interval_minutes * 60,
+                    ),
+                )
+            )
         if self.yaraify is not None:
-            jobs.append(("yaraify_rules", self.yaraify.sync_rules))
+            jobs.append(
+                (
+                    "yaraify_rules",
+                    partial(
+                        self.yaraify.sync_rules,
+                        min_interval=self.settings.yaraify_interval_minutes * 60,
+                    ),
+                )
+            )
         if self.urlhaus is not None:
-            jobs.append(("urlhaus_clamav", self.urlhaus.sync_clamav))
-            jobs.append(("urlhaus_urls", self.urlhaus.sync_urls))
+            jobs.append(
+                (
+                    "urlhaus_urls",
+                    partial(
+                        self.urlhaus.sync_urls,
+                        min_interval=self.settings.urlhaus_interval_minutes * 60,
+                    ),
+                )
+            )
         if self.mb_batches is not None:
             if self.settings.mb_batches_kind == "daily":
                 jobs.append(("mb_batch_daily", self.mb_batches.sync_daily))

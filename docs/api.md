@@ -12,7 +12,7 @@ Related: [install.md](install.md), [admin-guide.md](admin-guide.md),
 
 ---
 
-## Base URL and the `/api/v1` mismatch
+## Base URL and the `/api/v1` prefix
 
 The app is created with no `root_path` and no router prefix, so every route is
 served at the root:
@@ -31,13 +31,17 @@ Three consumers default to a `/api/v1` base URL:
 | `cpanel/user-plugin/cpanel/addon_pillar/PillarUser.pm` | `http://127.0.0.1:8410/api/v1` |
 | `cpanel/hooks/lib/PillarHooks.pm` | `http://127.0.0.1:8410/api/v1` |
 
-With those defaults every call returns `404`. Set the base URL to
-`http://127.0.0.1:8410` in each config file until the agent grows a prefix (or
-the consumers drop it).
+An HTTP middleware strips the `/api/v1` prefix from `path` and `raw_path`
+before routing (`pillar/api/app.py`), so both base URLs work:
 
-The PHP sensor has the same problem for its ML call: it posts to
-`{PILLAR_AGENT_URL}/api/v1/waf/inspect`. It fails open, so the effect is
-"ML never blocks", not "site breaks".
+```bash
+curl -s http://127.0.0.1:8410/health        # 200
+curl -s http://127.0.0.1:8410/api/v1/health # 200
+```
+
+This also covers the PHP sensor's ML call to
+`{PILLAR_AGENT_URL}/api/v1/waf/inspect`. The sensor still fails open, so a
+missing agent degrades to "ML never blocks", not "site breaks".
 
 ---
 
@@ -830,12 +834,12 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:8410/watch/unsuspend | jq
 ```
 
-> **The registry is not yet read by `pillar watch`.** `WatchRegistry` has an
-> `active_roots()` method that returns every non-suspended account's roots, but
-> `pillar/cli.py` does not call it: `pillar watch` still takes its roots from
-> `--path` (default `/home`). The registry is a durable record of what the hooks
-> reported; wiring it into the watcher is the remaining step. Until then,
-> suspending an account does not stop the watcher from scanning its files.
+> **`pillar watch` reads this registry.** On start it calls
+> `WatchRegistry.active_roots()` and combines every non-suspended account's
+> roots with `--path` / `PILLAR_WATCH_PATHS`. Registering an account adds it to
+> the scan set; suspending or unregistering one removes it the next time the
+> watcher starts or the service restarts. A corrupt or unreadable registry is
+> logged and skipped — the watcher still runs with its configured roots.
 
 ---
 
@@ -846,14 +850,10 @@ are listed so you can tell a missing feature from a misconfiguration.
 
 | Method | Path | Referenced by | Effect of the 404 |
 |---|---|---|---|
-| `POST` | `/api/v1/waf/inspect` | `waf/php-sensor/pillar-sensor.php` | ML never blocks; sensor fails open |
-| `POST` | `/waf/event` | `waf/php-sensor/pillar-sensor.php` | Event reports are dropped |
-| `POST` | `/api/v1/waf/event` | `waf/php-sensor/pillar-sensor.php` | Event reports are dropped |
 | `POST` | `/waf/upload-check` | `waf/php-sensor/pillar-sensor.php` | Upload checking never blocks |
 
-The `/watch/*` endpoints **do** exist (see above), but the hooks call them at
-`/api/v1/watch/*`. With the shipped `/api/v1` base URL they still 404; correct
-`api_url` in `/etc/pillar/hooks.conf` to `http://127.0.0.1:8410` and they work.
+`/waf/inspect`, `/waf/event` and `/watch/*` **do** exist, at the root and under
+`/api/v1` (the prefix is stripped in middleware).
 
 Every consumer fails open on a 404, so none of these break a site or a cPanel
 operation. They do mean the feature is inert.

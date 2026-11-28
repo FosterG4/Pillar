@@ -9,11 +9,48 @@ A self-hosted antimalware + WAF platform for cPanel hosting servers.
 | Layer | Language | Path |
 |---|---|---|
 | Agent (scanner, intel, remediation, REST API) | Python 3.11+ | `pillar/` |
+| ML detection (supervised + per-site baseline) | Python | `pillar/waf/ml/` |
 | WAF PHP sensor (Phase 4A) | PHP 7.4+/8.x | `waf/php-sensor/` |
 | WAF C Zend extension (Phase 4B) | C | `waf/ext/` |
-| ML detection (Phase 7) | Python | `pillar/waf/ml/` |
-| cPanel/WHM plugins | Perl | `cpanel/` |
+| cPanel/WHM plugins + hooks | Perl | `cpanel/` |
 | Packaging | shell / RPM / DEB | `deploy/` |
+| Integration tests | Python + Docker | `tests/integration/` |
+
+## Phase status
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | Scaffold, config, secrets | ✅ done |
+| 1 | Intel pipeline + hash scanner | ✅ done |
+| 2 | YARA + heuristics + quarantine | ✅ done |
+| 3 | Full remediation | ✅ done |
+| 4A | WAF PHP sensor | ✅ done |
+| 4B | WAF C Zend extension | ✅ done |
+| 5 | REST API + cPanel/WHM plugins + hooks | ✅ done |
+| 6 | Packaging, docs, integration tests | ✅ done |
+| 7 | ML detection (dual model) | ✅ done |
+
+**Gate: 460 tests (362 unit + 98 integration), ruff clean, mypy clean (39 files).**
+Plus 32/32 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
+23 WHM, 54 user-plugin, 111 deploy.
+
+### Known gaps
+
+The Phase 7 `p8-*` items are closed:
+
+- `pillar watch` combines `WatchRegistry.active_roots()` with
+  `--path` / `PILLAR_WATCH_PATHS`.
+- `PILLAR_WATCH_PATHS`, `PILLAR_WATCH_DEBOUNCE_SECONDS` and the
+  `PILLAR_*_INTERVAL_*` settings are read (scheduler passes each interval to
+  its client).
+- `/api/v1` is stripped in HTTP middleware, so all consumers' default base
+  URLs work.
+- `waf/ext/README.md` documents all four INI settings.
+- `PILLAR_ML_BASELINE_EXACT_CACHE` can disable the exact-value cache, and
+  loading with it off drops values already on disk.
+
+Still open: the PHP sensor posts to `/waf/upload-check`, which the agent does
+not serve (the sensor fails open, so upload checking is inert).
 
 ## Use multiple agents
 
@@ -95,6 +132,30 @@ reports and left incomplete work (`pillar/api/` had `schemas.py` but no
 - Never let two agents edit the same file.
 - The parent does integration and the gate; agents do leaf modules.
 - Prefer a fresh agent for a new independent task over replying to an idle one.
+- **Never let an agent own a shared resource while you validate.** The
+  integration-tests agent ran 86 minutes and its `docker compose down` in the
+  session teardown kept killing the parent's test runs. If an agent owns Docker,
+  a port, or a database, stop it before you run the gate.
+
+### 8. Ask agents to verify claims mechanically
+
+The highest-yield review technique found in this repo: tell the docs agent to
+extract every setting, command and route from the source and confirm each
+appears in the docs with the correct default. It found **13 real bugs** — a
+detector loading a non-existent rule path, an endpoint that destroyed a
+baseline, a restore that left files unreadable, a cleaner called with the wrong
+signature, and more.
+
+A verification script that compares code to prose is cheap and finds things
+tests miss, because tests only cover what someone thought to test.
+
+### 9. Integration tests find what unit tests cannot
+
+The Docker suite found three more bugs the unit tests missed: `POST /scan` never
+persisted findings, the PHP router cached `realpath()` so a restored file looked
+missing, and a test wrote to the wrong account's web root.
+
+Write the end-to-end test even when the unit tests are green.
 
 ## The gate
 
@@ -102,7 +163,7 @@ Every phase must pass all of this before it is considered done:
 
 ```powershell
 cd D:\project\Pillar
-.\.venv\Scripts\python.exe -m pytest          # all tests
+.\.venv\Scripts\python.exe -m pytest          # all tests, incl. integration
 .\.venv\Scripts\python.exe -m ruff check .    # lint
 .\.venv\Scripts\python.exe -m mypy pillar     # types
 ```
@@ -167,6 +228,11 @@ perl cpanel/whm-plugin/tests/test_pillar_pm.pl
   in-memory `scan_data()` for YARA tests.
 - Use `tmp_path` for all state; never touch the real `~/.pillar`.
 - Add tests only for behaviour the change introduces or fixes.
+- **Never use a real-looking credential format in a test**, even a fake one.
+  GitHub push protection blocked a push because a test contained
+  `sk_live_9f3c...` — a synthetic Stripe-shaped string. Use
+  `test-token-not-a-real-credential-0000` instead.
+- Integration tests must **skip, never fail**, when Docker is unavailable.
 
 ## Secrets
 
@@ -174,23 +240,36 @@ perl cpanel/whm-plugin/tests/test_pillar_pm.pl
 - `.env.example` holds **empty placeholders only**.
 - Before committing, verify:
   ```powershell
-  git add -A --dry-run | Select-String '\.env|secret|\.key|\.pem|\.db'
+  git add -A --dry-run | Select-String '\.env|secret|\.key|\.pem|\.db|sk_live'
   ```
   It must return nothing.
+
+## Documentation
+
+Every doc must be verifiable against the code. Before claiming a doc is done,
+extract the facts mechanically:
+
+- every `PILLAR_*` field from `pillar/config.py` appears in `docs/install.md`
+  with the correct default
+- every `@*.command()` from `pillar/cli.py` appears in `docs/admin-guide.md`
+- every `@app.<verb>()` route from `pillar/api/app.py` appears in `docs/api.md`
+- every repo-relative path mentioned in a doc exists
+
+This check found 13 real bugs. Do not skip it.
 
 ## Phase status
 
 | Phase | Scope | Status |
 |---|---|---|
-| 0 | Scaffold, config, secrets | done |
-| 1 | Intel pipeline + hash scanner | done |
-| 2 | YARA + heuristics + quarantine | done |
-| 3 | Full remediation | done |
-| 4A | WAF PHP sensor | done |
-| 4B | WAF C Zend extension | done |
-| 5 | REST API + cPanel/WHM plugins | in progress |
-| 6 | Packaging, docs | in progress |
-| 7 | ML detection (dual model) | done |
+| 0 | Scaffold, config, secrets | ✅ done |
+| 1 | Intel pipeline + hash scanner | ✅ done |
+| 2 | YARA + heuristics + quarantine | ✅ done |
+| 3 | Full remediation | ✅ done |
+| 4A | WAF PHP sensor | ✅ done |
+| 4B | WAF C Zend extension | ✅ done |
+| 5 | REST API + cPanel/WHM plugins + hooks | ✅ done |
+| 6 | Packaging, docs, integration tests | ✅ done |
+| 7 | ML detection (dual model) | ✅ done |
 
-See `docs/ml-model.md` for the ML design and
-`c:\Users\dikky\.copilot\session-state\...\plan.md` for the full roadmap.
+See [docs/how-it-works.md](docs/how-it-works.md) for the system end to end and
+[docs/ml-model.md](docs/ml-model.md) for the ML design.

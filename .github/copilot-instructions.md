@@ -12,9 +12,10 @@ short version that applies to every task.
 | ML detection (supervised + per-site baseline) | Python | `pillar/waf/ml/` |
 | WAF PHP sensor | PHP 7.4+/8.x | `waf/php-sensor/` |
 | WAF C Zend extension | C | `waf/ext/` |
-| cPanel/WHM plugins | Perl | `cpanel/` |
+| cPanel/WHM plugins + hooks | Perl | `cpanel/` |
 | Packaging (systemd, RPM, DEB) | shell | `deploy/` |
 | Tests | pytest / phpt / Perl | `tests/`, `waf/ext/tests/`, `cpanel/*/tests/` |
+| Integration tests | Python + Docker | `tests/integration/` |
 
 ## Build and test
 
@@ -36,10 +37,13 @@ docker run --rm -v D:\project\Pillar\waf\ext:/src:ro -w /tmp php:8.3-cli bash -c
    cp -r /src/tests /b/ && cd /b && phpize && ./configure --enable-pillar_waf && `
    make -j4 && NO_INTERACTION=1 make test TESTS='-q'"
 
-# Perl plugins
-perl -c cpanel/whm-plugin/whostmgr/docroot/cgi/addon_pillar/Pillar.pm
-perl -c cpanel/user-plugin/cpanel/addon_pillar/PillarUser.pm
+# Perl plugins and hooks
 perl cpanel/whm-plugin/tests/test_pillar_pm.pl
+perl cpanel/user-plugin/tests/test_pillar_user_pm.pl
+perl cpanel/hooks/tests/test_pillar_hooks.pl
+
+# Deploy scripts
+sh deploy/tests/test_deploy.sh
 ```
 
 ## Non-negotiable rules
@@ -56,6 +60,10 @@ perl cpanel/whm-plugin/tests/test_pillar_pm.pl
 4. **Use `tmp_path` for all state.** Never touch the real `~/.pillar`.
 5. **Phase-gated work.** Do not start Phase N+1 until Phase N is integrated and
    the gate is green.
+6. **Never use a real-looking credential format in a test**, even a fake one.
+   GitHub push protection blocked a push because a test contained
+   `sk_live_9f3c...`. Use `test-token-not-a-real-credential-0000`.
+7. **Integration tests must skip, never fail**, when Docker is unavailable.
 
 ## Language conventions
 
@@ -95,6 +103,10 @@ scopes**. When delegating:
 - End the prompt with the exact validation commands and require their output.
 - Cap iterations and forbid open-ended exploration.
 - **Verify the output yourself** — agents get interrupted and leave partial work.
+- **Never let an agent own a shared resource while you validate.** An agent that
+  runs `docker compose down` will kill your test runs.
+- **Ask agents to verify claims mechanically** (code vs docs). This found 13
+  real bugs in this repo.
 
 See `AGENTS.md` for the full workflow, including a real example of an agent that
 wrote 72 probe scripts and zero C code.

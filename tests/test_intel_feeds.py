@@ -100,37 +100,56 @@ class TestUrlhausClient:
         http = httpx.Client(transport=httpx.MockTransport(transport))
         return UrlhausClient("test-key", cache, tmp_path / "feeds", http)
 
-    def test_sync_clamav_counts_signatures(self, cache, tmp_path):
+    def test_sync_urls_parses_the_csv_export(self, cache, tmp_path):
         body = (
-            b"# URLhaus ClamAV signature database\n"
-            b"Malware.URL:1:0:*:616263\n"
-            b"Malware.URL:2:0:*:646566\n"
-            b"\n"
+            b"################################################\n"
+            b"# abuse.ch URLhaus Database Dump (CSV)\n"
+            b'"1","2026-11-27 19:48:06","http://evil.example/a","online",'
+            b'"2026-11-27 19:48:06","malware_download","None","link","reporter"\n'
+            b'"2","2026-11-27 19:47:27","http://evil.example/b","offline",'
+            b'"2026-11-27 19:47:27","malware_download","None","link","reporter"\n'
         )
 
         def handler(request):
             assert "test-key" in str(request.url)
-            assert "clamav" in str(request.url)
-            return httpx.Response(200, content=body)
-
-        client = self._client(cache, tmp_path, handler)
-        assert client.sync_clamav(min_interval=0) == 2
-
-        target = tmp_path / "feeds" / "urlhaus.ndb"
-        assert target.is_file()
-        assert target.read_bytes() == body
-        assert cache.feed_file("urlhaus_clamav")["items"] == 2
-
-    def test_sync_urls(self, cache, tmp_path):
-        body = b"# comment\nhttp://evil.example/a\nhttp://evil.example/b\n"
-
-        def handler(request):
-            assert "text" in str(request.url)
+            assert "recent.csv" in str(request.url)
             return httpx.Response(200, content=body)
 
         client = self._client(cache, tmp_path, handler)
         assert client.sync_urls(min_interval=0) == 2
-        assert (tmp_path / "feeds" / "urls.txt").is_file()
+
+        target = tmp_path / "feeds" / "urlhaus-recent.csv"
+        assert target.is_file()
+        assert target.read_bytes() == body
+        assert cache.feed_file("urlhaus_urls")["items"] == 2
+
+    def test_online_status_is_recorded(self, cache, tmp_path):
+        body = (
+            b'"1","d","http://evil.example/a","online","d","t","None","l","r"\n'
+            b'"2","d","http://evil.example/b","offline","d","t","None","l","r"\n'
+        )
+
+        def handler(request):
+            return httpx.Response(200, content=body)
+
+        client = self._client(cache, tmp_path, handler)
+        client.sync_urls(min_interval=0)
+        online = cache.lookup_hash("http://evil.example/a")
+        offline = cache.lookup_hash("http://evil.example/b")
+        assert online is not None and online.source_ref == "online"
+        assert offline is not None and offline.source_ref == "offline"
+
+    def test_non_http_rows_are_skipped(self, cache, tmp_path):
+        body = (
+            b'"1","d","ftp://evil.example/a","online","d","t","None","l","r"\n'
+            b'"2","d","http://evil.example/b","online","d","t","None","l","r"\n'
+        )
+
+        def handler(request):
+            return httpx.Response(200, content=body)
+
+        client = self._client(cache, tmp_path, handler)
+        assert client.sync_urls(min_interval=0) == 1
 
     def test_requires_auth_key(self, cache, tmp_path):
         from pillar.intel.urlhaus import UrlhausClient
@@ -139,12 +158,14 @@ class TestUrlhausClient:
             UrlhausClient("", cache, tmp_path / "feeds")
 
     def test_respects_min_interval(self, cache, tmp_path):
+        body = b'"1","d","http://evil.example/a","online","d","t","None","l","r"\n'
+
         def handler(request):
-            return httpx.Response(200, content=b"sig1\n")
+            return httpx.Response(200, content=body)
 
         client = self._client(cache, tmp_path, handler)
-        assert client.sync_clamav(min_interval=0) == 1
-        assert client.sync_clamav(min_interval=3600) == 0
+        assert client.sync_urls(min_interval=0) == 1
+        assert client.sync_urls(min_interval=3600) == 0
 
 
 class TestMalwareBazaarBatchClient:
@@ -265,18 +286,18 @@ class TestSchedulerFeedSelection:
         assert "yaraify_rules" in names
         assert "mb_recent" not in names
         assert "otx" not in names
-        assert "urlhaus_clamav" not in names
+        assert "urlhaus_urls" not in names
 
     def test_keys_enable_keyed_feeds(self, cache, tmp_path):
         sched = self._scheduler(cache, tmp_path, mb_key="k", otx_key="o")
         names = [name for name, _ in sched._jobs()]
-        assert {"mb_recent", "mb_full", "otx", "urlhaus_clamav", "urlhaus_urls"} <= set(names)
+        assert {"mb_recent", "mb_full", "otx", "urlhaus_urls"} <= set(names)
 
     def test_disabled_feeds_are_absent(self, cache, tmp_path):
         sched = self._scheduler(cache, tmp_path, yaraify_enabled=False, urlhaus_enabled=False)
         names = [name for name, _ in sched._jobs()]
         assert "yaraify_rules" not in names
-        assert "urlhaus_clamav" not in names
+        assert "urlhaus_urls" not in names
 
     def test_batch_kind_selects_job(self, cache, tmp_path):
         hourly = self._scheduler(cache, tmp_path, mb_batches_enabled=True)

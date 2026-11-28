@@ -51,6 +51,13 @@ class TestHealth:
     def test_docs_available(self, client: TestClient) -> None:
         assert client.get("/docs").status_code == 200
 
+    def test_api_v1_prefix_is_stripped(self, client: TestClient) -> None:
+        assert client.get("/api/v1/health").status_code == 200
+
+    def test_api_v1_prefix_with_auth(self, client: TestClient) -> None:
+        resp = client.get("/api/v1/status", headers=auth())
+        assert resp.status_code == 200
+
 
 class TestAuth:
     @pytest.mark.parametrize(

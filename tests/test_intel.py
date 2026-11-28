@@ -95,6 +95,35 @@ class TestMalwareBazaarClient:
         with pytest.raises(ValueError):
             MalwareBazaarClient("", cache)
 
+    def test_parses_the_headerless_export(self, cache):
+        """The real export has no header row and a space inside each quote."""
+        body = (
+            '"2026-11-27 19:45:02", "' + "a" * 64 + '", "' + "b" * 32 + '", "None", "reporter"\n'
+            '"2026-11-27 19:40:17", "' + "c" * 64 + '", "' + "d" * 32 + '", "None", "reporter"\n'
+        )
+
+        def handler(request):
+            return httpx.Response(200, text=body)
+
+        client = self._client(cache, handler)
+        assert client.sync_recent(min_interval=0) == 4
+        assert cache.lookup_hash("a" * 64) is not None
+        assert cache.lookup_hash("b" * 32) is not None
+        assert cache.lookup_hash("c" * 64) is not None
+        assert cache.lookup_hash("d" * 32) is not None
+
+    def test_skips_malformed_rows(self, cache):
+        body = (
+            '"d", "not-a-hash", "also-bad", "None", "r"\n'
+            '"d", "' + "a" * 64 + '", "' + "b" * 32 + '", "None", "r"\n'
+        )
+
+        def handler(request):
+            return httpx.Response(200, text=body)
+
+        client = self._client(cache, handler)
+        assert client.sync_recent(min_interval=0) == 2
+
 
 class TestOtxClient:
     def _client(self, cache, transport):
@@ -136,3 +165,48 @@ class TestOtxClient:
 
         with pytest.raises(ValueError):
             OtxClient("", cache)
+
+
+class TestSchedulerIntervals:
+    def test_jobs_use_configured_intervals(self, cache, monkeypatch):
+        from pillar.config import Settings
+        from pillar.intel.scheduler import IntelScheduler
+
+        monkeypatch.setenv("PILLAR_MALWAREBAZAAR_AUTH_KEY", "test-auth-key")
+        monkeypatch.setenv("PILLAR_OTX_API_KEY", "test-otx-key")
+        monkeypatch.setenv("PILLAR_YARAIFY_ENABLED", "false")
+        monkeypatch.setenv("PILLAR_URLHAUS_ENABLED", "false")
+        monkeypatch.setenv("PILLAR_MB_RECENT_INTERVAL_MINUTES", "25")
+        monkeypatch.setenv("PILLAR_MB_FULL_INTERVAL_HOURS", "2")
+        monkeypatch.setenv("PILLAR_OTX_INTERVAL_MINUTES", "90")
+
+        settings = Settings(_env_file=None)  # type: ignore[call-arg]
+        scheduler = IntelScheduler(settings, cache)
+
+        captured: dict[str, int] = {}
+
+        class FakeClient:
+            def sync_recent(self, min_interval: int = 0) -> int:
+                captured["mb_recent"] = min_interval
+                return 0
+
+            def sync_full(self, min_interval: int = 0) -> int:
+                captured["mb_full"] = min_interval
+                return 0
+
+            def sync_subscribed_pulses(self, min_interval: int = 0) -> int:
+                captured["otx"] = min_interval
+                return 0
+
+        fake = FakeClient()
+        scheduler.mb = fake  # type: ignore[assignment]
+        scheduler.otx = fake  # type: ignore[assignment]
+
+        for _name, job in scheduler._jobs():
+            job()
+
+        assert captured == {
+            "mb_recent": 25 * 60,
+            "mb_full": 2 * 3600,
+            "otx": 90 * 60,
+        }

@@ -144,7 +144,8 @@ Design notes:
 - **`ready` requires both** the global `min_samples` *and* ≥5 samples for that
   specific parameter. A parameter seen twice should not be judged.
 - **Exact-value cache** is a bounded counter (cap 200) evicting the rarest
-  entry, so repeats score exactly 0 without unbounded memory.
+  entry, so repeats score exactly 0 without unbounded memory. It can be
+  disabled with `PILLAR_ML_BASELINE_EXACT_CACHE=false`.
 - **Length bonus** exists because `length` is log-scaled; without it a 10 KB
   value only reaches ~2 sigma.
 - **Atomic save** via `.tmp` + `replace`.
@@ -317,8 +318,9 @@ written to the model or baseline files.
 The one exception is the baseline's exact-value cache, which keeps at most 200
 distinct values per parameter so that repeats score as normal. That cache is
 what makes "this exact query was seen 400 times" work. If your policy forbids
-storing any raw values, the cache can be disabled — repeats then fall back to
-statistical scoring.
+storing any raw values, set `PILLAR_ML_BASELINE_EXACT_CACHE=false`: values are
+no longer remembered, values already on disk are dropped when a baseline is
+loaded, and repeats fall back to statistical scoring.
 
 Model files are plain JSON, so an operator can audit exactly what the WAF
 learned.

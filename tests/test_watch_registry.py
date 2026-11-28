@@ -190,3 +190,61 @@ class TestWatchEndpoints:
         body = client.get("/watch", headers=auth()).json()
         assert body["count"] == 0
         assert body["accounts"] == []
+
+
+class TestCliWatchRoots:
+    def test_merges_explicit_roots_and_registry(self, tmp_path: Path, monkeypatch) -> None:
+        from pillar.api import watch_registry as registry_module
+        from pillar.cli import _watch_roots
+        from pillar.config import Settings
+
+        explicit = tmp_path / "explicit"
+        explicit.mkdir()
+        registered = tmp_path / "registered"
+        registered.mkdir()
+        missing = tmp_path / "missing"
+
+        class FakeRegistry:
+            def __init__(self, path: Path) -> None:
+                self.path = path
+
+            def load(self) -> int:
+                return 1
+
+            def active_roots(self) -> list[str]:
+                return [str(registered), str(missing)]
+
+        monkeypatch.setattr(registry_module, "WatchRegistry", FakeRegistry)
+        settings = Settings(state_dir=tmp_path / "state", _env_file=None)  # type: ignore[call-arg]
+
+        assert _watch_roots(settings, [explicit, missing]) == [explicit, registered]
+
+    def test_path_flag_overrides_configured_paths(self, tmp_path: Path, monkeypatch) -> None:
+        from pillar.api import watch_registry as registry_module
+        from pillar.cli import _watch_roots
+        from pillar.config import Settings
+
+        explicit = tmp_path / "explicit"
+        explicit.mkdir()
+        configured = tmp_path / "configured"
+        configured.mkdir()
+
+        class EmptyRegistry:
+            def __init__(self, path: Path) -> None:
+                self.path = path
+
+            def load(self) -> int:
+                return 0
+
+            def active_roots(self) -> list[str]:
+                return []
+
+        monkeypatch.setattr(registry_module, "WatchRegistry", EmptyRegistry)
+        settings = Settings(
+            state_dir=tmp_path / "state",
+            watch_paths=str(configured),
+            _env_file=None,  # type: ignore[call-arg]
+        )
+
+        assert _watch_roots(settings, [explicit]) == [explicit]
+        assert _watch_roots(settings, None) == [configured]

@@ -21,6 +21,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
@@ -151,6 +152,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url="/docs",
         redoc_url=None,
     )
+
+    # The PHP sensor and the cPanel plugins default to an `/api/v1` base URL,
+    # while the agent serves at the root. Rewrite the prefix away so both base
+    # URLs work without duplicating every route.
+    @app.middleware("http")
+    async def _strip_api_prefix(request: Request, call_next: Any) -> Any:
+        path = request.scope.get("path", "")
+        if path == "/api/v1" or path.startswith("/api/v1/"):
+            request.scope["path"] = path[len("/api/v1") :] or "/"
+            raw = request.scope.get("raw_path")
+            if isinstance(raw, bytes) and raw.startswith(b"/api/v1"):
+                request.scope["raw_path"] = raw[len(b"/api/v1") :] or b"/"
+        return await call_next(request)
 
     # --- error handling -------------------------------------------------
 
@@ -495,7 +509,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from pillar.waf.ml.baseline import BaselineStore
 
         state = _state(request)
-        store = BaselineStore(state.settings.resolved_ml_baseline_dir)
+        store = BaselineStore(
+            state.settings.resolved_ml_baseline_dir,
+            remember_exact_values=state.settings.ml_baseline_exact_cache,
+        )
         # Load first: a fresh store would start from zero observations and
         # save_all() would overwrite the existing baseline with a single sample.
         store.load_all()
@@ -639,7 +656,7 @@ def _intel_payload(state: AppState) -> IntelResponse:
         for feed, (last_sync, items) in state.cache.sync_state().items()
     ]
     feed_files: list[IntelFeedFileModel] = []
-    for name in ("yaraify_rules", "urlhaus_clamav", "urlhaus_urls"):
+    for name in ("yaraify_rules", "urlhaus_urls"):
         record = state.cache.feed_file(name)
         if record is not None:
             feed_files.append(
@@ -674,7 +691,10 @@ def _ml_status(state: AppState) -> MlStatusResponse:
 
     sites: list[str] = []
     try:
-        store = BaselineStore(settings.resolved_ml_baseline_dir)
+        store = BaselineStore(
+            settings.resolved_ml_baseline_dir,
+            remember_exact_values=settings.ml_baseline_exact_cache,
+        )
         store.load_all()
         sites = store.site_ids()
     except Exception:
