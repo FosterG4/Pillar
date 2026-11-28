@@ -34,6 +34,7 @@ installs keep working with no new dependency. ``cryptography`` and
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -246,10 +247,30 @@ class HubClient:
         if not isinstance(channel_info, dict):
             raise HubError("channel pointer is not an object")
 
-        version = channel_info.get("version")
+        # The frozen channel-pointer schema (hub docs/CONTRACT.md §7) is:
+        #
+        #   {"latest": 123, "manifest": "snapshots/v000123-.../manifest.json"}
+        #
+        # An earlier client looked for "version" and "snapshot"/"dir" instead,
+        # so it rejected every pointer a real hub publishes with "channel
+        # pointer has no snapshot name". The client was wrong, not the hub: the
+        # schema is frozen and the hub is the one that writes it. Accept the
+        # contract keys, and keep the older spellings working so a hub deployed
+        # against a pre-contract client still syncs.
+        version = channel_info.get("latest") or channel_info.get("version")
+        manifest_ref = channel_info.get("manifest")
         snapshot_name = channel_info.get("snapshot") or channel_info.get("dir")
+        if (not snapshot_name) and isinstance(manifest_ref, str) and manifest_ref:
+            # Derive the snapshot directory from the manifest path:
+            # "snapshots/v000123-.../manifest.json" -> "v000123-...".
+            parts = manifest_ref.rstrip("/").split("/")
+            if len(parts) >= 2 and parts[-1] == MANIFEST_FILE and parts[-2]:
+                snapshot_name = parts[-2]
         if not snapshot_name or not isinstance(snapshot_name, str):
-            raise HubError("channel pointer has no snapshot name")
+            raise HubError(
+                "channel pointer has no snapshot name "
+                f"(keys present: {sorted(channel_info)})"
+            )
         # The name becomes a path component: refuse anything that could escape.
         if "/" in snapshot_name or "\\" in snapshot_name or ".." in snapshot_name:
             raise HubError(f"channel pointer has an unsafe snapshot name: {snapshot_name!r}")
@@ -369,8 +390,6 @@ class HubClient:
                 raise HubError(
                     f"part {key} size mismatch: got {len(blob)}, manifest says {part.size}"
                 )
-            import hashlib
-
             digest = hashlib.sha256(blob).hexdigest()
             if digest != part.sha256:
                 raise HubError(f"part {key} hash mismatch")
@@ -424,9 +443,18 @@ class HubClient:
                         continue
                     if not isinstance(record, dict):
                         continue
-                    value = str(record.get("value") or "")
-                    itype = str(record.get("itype") or record.get("type") or "")
-                    source = str(record.get("source") or "hub")
+                    # The hub writes a compact record to keep the stream small:
+                    #   {"v": "<value>", "t": "<itype>", "s": "<source>", "r": "<ref>"}
+                    # An earlier client read only the long spellings ("value",
+                    # "itype", "source"), so EVERY IOC was silently dropped --
+                    # a real hub published one domain indicator and the client
+                    # imported zero, with no error anywhere. Accept both.
+                    value = str(record.get("value") or record.get("v") or "")
+                    itype = str(
+                        record.get("itype") or record.get("type") or record.get("t") or ""
+                    )
+                    source = str(record.get("source") or record.get("s") or "hub")
+                    source_ref = record.get("source_ref") or record.get("r")
                     if not value or not itype:
                         continue
                     indicators.append(
@@ -434,7 +462,7 @@ class HubClient:
                             value=value,
                             itype=itype,
                             source=source,
-                            source_ref=record.get("source_ref"),
+                            source_ref=source_ref,
                         )
                     )
 
@@ -485,7 +513,17 @@ class HubClient:
                 log.info("hub: %d withdrawn indicator(s) removed for %s", removed, source)
 
     def _apply_waf_and_ml(self, snapshot: Path) -> None:
-        """Stage the hub's WAF rules and ML model where the agent looks for them."""
+        """Stage the hub's WAF rules and ML model where the agent looks for them.
+
+        Each installed artifact is also recorded with ``record_feed_file``. The
+        standalone clients do that for every download, and both ``GET /intel``
+        and the WHM Threat intel page build their "artifacts" table from it.
+        Skipping it in hub mode leaves those pages reporting no WAF rules, no
+        model and no YARA pack even after a fully successful sync -- the sync is
+        fine, the reporting is simply empty, which reads as "the hub is not
+        working". Reproduced by syncing a real snapshot and seeing
+        ``"feed_files": []``.
+        """
         rules_src = snapshot / "waf-rules.json"
         if rules_src.is_file():
             destination = self._state_dir / "waf-rules" / "builtin.json"
@@ -493,12 +531,14 @@ class HubClient:
             tmp = destination.with_suffix(".tmp")
             shutil.copyfile(rules_src, tmp)
             os.replace(tmp, destination)
+            self._record_artifact("hub_waf_rules", destination)
 
         c_src = snapshot / "waf-rules.txt"
         if c_src.is_file():
             destination = self._state_dir / "waf-rules" / "pillar.rules"
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(c_src, destination)
+            self._record_artifact("hub_waf_rules_c", destination)
 
         model_src = snapshot / "ml-supervised.json"
         if model_src.is_file():
@@ -507,14 +547,35 @@ class HubClient:
             tmp = destination.with_suffix(".tmp")
             shutil.copyfile(model_src, tmp)
             os.replace(tmp, destination)
+            self._record_artifact("hub_ml_model", destination)
 
         rules_tar = snapshot / "yara-rules.tar.zst"
         if rules_tar.is_file():
             destination = self._state_dir / "yara-rules"
             destination.mkdir(parents=True, exist_ok=True)
-            self._extract_yara(rules_tar, destination)
+            written = self._extract_yara(rules_tar, destination)
+            self._record_artifact("hub_yara_rules", rules_tar, items=written)
 
-    def _extract_yara(self, archive: Path, destination: Path) -> None:
+    def _record_artifact(self, feed: str, path: Path, *, items: int = 0) -> None:
+        """Record an installed artifact for the intel/feed-health reporting.
+
+        Best effort: a recording failure must never fail an otherwise-good sync,
+        because the rules are already on disk and the scanner is already using
+        them.
+        """
+        try:
+            data = path.read_bytes() if path.is_file() else b""
+            self._cache.record_feed_file(
+                feed=feed,
+                path=str(path),
+                sha256=hashlib.sha256(data).hexdigest() if data else "",
+                size=len(data),
+                items=items,
+            )
+        except Exception as exc:  # noqa: BLE001 - reporting must not break a sync
+            log.warning("hub: could not record artifact %s: %s", feed, exc)
+
+    def _extract_yara(self, archive: Path, destination: Path) -> int:
         """Extract the YARA pack with the hostile-archive guards."""
         try:
             import zstandard
@@ -550,6 +611,7 @@ class HubClient:
                 log.info("hub: installed %d YARA rule file(s)", written)
         finally:
             tar_path.unlink(missing_ok=True)
+        return written
 
     def _prune_old_snapshots(self, keep: int = 3) -> None:
         if not self.snapshots_dir.is_dir():

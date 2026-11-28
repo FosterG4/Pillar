@@ -34,13 +34,13 @@ the Known gaps section.
 | 6 | Packaging, docs, integration tests | ✅ RPM + DEB build, install and run verified |
 | 7 | ML detection (dual model) | ✅ done (no precision benchmark) |
 | 8 | Active-mode safety + privilege split (P0/P1 from review) | ✅ done |
-| 9 | WHM/cPanel integration, cleaner safety gate, hub client (H4/H5) | ✅ done |
+| 9 | WHM/cPanel integration, cleaner safety gate, hub client (H4/H5/H6) | ✅ done — hub client proven against a real published snapshot |
 
 **Not production-ready for active mode.** Detect-only is safe. Before telling
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 1058 tests (953 unit + 105 integration); 1041 passed, 17 skipped.**
+**Gate: 1061 tests (956 unit + 105 integration); 1044 passed, 17 skipped.**
 ruff clean, mypy clean (44 files).
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
 24 WHM, 54 user-plugin, 133 deploy.
@@ -96,6 +96,20 @@ Rules for future changes:
   and left a crash-loop with no socket.
 
 ### Known gaps
+
+**A second Pillar instance on `localhost:8410` silently fails the integration
+suite.** The Docker suite talks to the agent at `127.0.0.1:8410`. On a Windows
+host with WSL, a Pillar install *inside* WSL is reachable from the Windows side
+through `wslrelay` on the same port. It serves `/health` 200, so nothing looks
+broken, but it has a different `PILLAR_API_TOKEN`, so all 61 authenticated
+integration tests fail with 401 while the container itself is perfectly healthy
+and `docker exec … curl` returns 200.
+
+Diagnose with `Get-NetTCPConnection -LocalPort 8410` (Windows) or
+`ss -tlnp | grep 8410` (Linux) and check whether the owner is `wslrelay` or a
+stray `uvicorn`. Stop the other instance before running the gate — this is the
+same class of mistake as letting an agent own a shared resource (§7 above), just
+with a port instead of a Docker daemon.
 
 **Packaging was declared done before it was ever installed.** Phase 6's spec and
 `debian/` directory were validated by reading them. Building and installing the

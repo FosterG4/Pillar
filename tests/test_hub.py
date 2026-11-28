@@ -67,6 +67,7 @@ class Snapshot:
         expires_at: datetime | None = None,
         channel: str = "stable",
         sources: dict[str, str] | None = None,
+        iocs: list[dict] | None = None,
     ) -> None:
         self.version = version
         self.created_at = created_at or datetime.now(UTC).replace(microsecond=0)
@@ -75,6 +76,7 @@ class Snapshot:
         self.hashes = hashes
         self.yara_rules = yara_rules or {}
         self.waf_rules = waf_rules or {"version": 1, "rules": []}
+        self.iocs = iocs or []
         self.sources = sources or {"malwarebazaar": self.created_at.isoformat()}
         stamp = self.created_at.strftime("%Y%m%dT%H%M%SZ")
         self.name = f"v{version:06d}-{stamp}"
@@ -105,7 +107,9 @@ class Snapshot:
     def build(self, key) -> Snapshot:  # noqa: ANN001
         parts: dict[str, bytes] = {
             "hashes.sha256": self._zst(self._sha_bin(self.hashes)),
-            "iocs": self._zst(b""),
+            "iocs": self._zst(
+                b"".join(json.dumps(rec).encode() + b"\n" for rec in self.iocs)
+            ),
             "yara-rules": self._yara_tar(),
             "waf-rules": json.dumps(self.waf_rules).encode(),
             "waf-rules-c": b"",
@@ -194,10 +198,15 @@ class FakeHub:
             raw["version"] = raw["version"] + 1000
             files[MANIFEST_FILE] = json.dumps(raw).encode()
         self.snapshots[snapshot.name] = type("S", (), {"files": files})()
+        # EXACTLY the frozen channel-pointer shape (hub docs/CONTRACT.md §7):
+        #   {"latest": <int>, "manifest": "snapshots/<name>/manifest.json"}
+        # The fixture used to publish {"version", "snapshot"}, which is what the
+        # client happened to look for -- so both agreed with each other and
+        # neither agreed with the real hub, and every real sync failed with
+        # "channel pointer has no snapshot name" while all tests stayed green.
         self.pointer = {
-            "version": snapshot.version,
-            "snapshot": snapshot.name,
-            "channel": snapshot.channel,
+            "latest": snapshot.version,
+            "manifest": f"snapshots/{snapshot.name}/{MANIFEST_FILE}",
         }
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -206,7 +215,7 @@ class FakeHub:
         path = self._strip_base(request.url.path.lstrip("/"))
         self.requests.append(path)
         if path.startswith("channels/"):
-            etag = f'"v{(self.pointer or {}).get("version", 0)}"'
+            etag = f'"v{(self.pointer or {}).get("latest", 0)}"'
             if request.headers.get("If-None-Match") == etag and self.pointer:
                 return httpx.Response(304, headers={"ETag": etag})
             if not self.pointer:
@@ -493,6 +502,113 @@ def test_waf_rules_and_model_are_installed(hub, key, tmp_path) -> None:  # noqa:
     assert "Pillar_Test" in yara.read_text()
     assert (tmp_path / "ml" / "supervised.json").is_file()
 
+    # Every installed artifact must be recorded, or GET /intel and the WHM
+    # Threat intel page report no artifacts after a fully successful sync --
+    # which reads to an operator as "the hub is not working".
+    for feed in ("hub_waf_rules", "hub_ml_model", "hub_yara_rules"):
+        assert client._cache.feed_file(feed) is not None, f"{feed} was not recorded"
+
+
+def test_sync_records_every_artifact_it_installs(hub, key, tmp_path) -> None:  # noqa: ANN001
+    """The intel/feed-health reporting must survive a hub sync.
+
+    Standalone clients call record_feed_file() for each download; the hub client
+    originally did not, so /intel returned "feed_files": [] in hub mode even
+    though the sync had installed the rules, the model and the YARA pack.
+    """
+    client, fake, _ = hub
+    fake.publish(
+        Snapshot(
+            1,
+            hashes=[SHA_SEED],
+            waf_rules={
+                "version": 1,
+                "rules": [
+                    {
+                        "id": "PILLAR-REC-1",
+                        "description": "recorded rule",
+                        "pattern": "badthing",
+                        "targets": ["params"],
+                        "severity": "high",
+                        "action": "block",
+                    }
+                ],
+            },
+            yara_rules={"rec.yar": "rule Rec { condition: true }"},
+        ).build(key)
+    )
+    assert client.sync(min_interval=0) > 0
+
+    for feed in ("hub_waf_rules", "hub_yara_rules"):
+        entry = client._cache.feed_file(feed)
+        assert entry is not None, f"{feed} was installed but not recorded"
+        # The path must point at something that exists, so the operator can go
+        # and look at it.
+        assert Path(str(entry["path"])).exists(), f"{feed} records a missing path"
+        assert entry["sha256"], f"{feed} records no checksum"
+
+
+# ---------------------------------------------------------------------------
+# Wire-format compatibility with a REAL hub
+#
+# Both of these were found by publishing a snapshot with the real `pillar-hub`
+# and pointing the client at it over HTTP. Neither could be caught before,
+# because the test fixture invented its own shape and the client agreed with it.
+# ---------------------------------------------------------------------------
+
+
+def test_channel_pointer_uses_the_frozen_contract_shape(hub, key) -> None:  # noqa: ANN001
+    """The hub publishes {"latest", "manifest"}, not {"version", "snapshot"}.
+
+    Client and fixture both used the latter, so every test passed while a real
+    sync failed with "channel pointer has no snapshot name".
+    """
+    client, fake, _ = hub
+    fake.publish(Snapshot(1, hashes=[SHA_SEED]).build(key))
+    # The fixture must serve the contract shape -- assert on it directly.
+    assert set(fake.pointer or {}) == {"latest", "manifest"}, (
+        f"fixture pointer is not the contract shape: {fake.pointer}"
+    )
+    assert str(fake.pointer["manifest"]).startswith("snapshots/")
+    assert str(fake.pointer["manifest"]).endswith("/manifest.json")
+
+    assert client.sync(min_interval=0) >= 0
+    assert client.installed_version == 1
+
+
+def test_client_accepts_the_hubs_compact_ioc_keys(hub, key) -> None:  # noqa: ANN001
+    """The hub writes {"v","t","s"} to keep the IOC stream small.
+
+    The client read only {"value","itype","source"}, so every IOC from a real
+    hub was silently dropped: the hub published one domain indicator and the
+    client imported zero, with no error. Verified against a published snapshot.
+    """
+    client, fake, _ = hub
+    fake.publish(
+        Snapshot(
+            1,
+            hashes=[SHA_SEED],
+            iocs=[{"v": "c2.example.invalid", "t": "domain", "s": "urlhaus", "r": "x"}],
+        ).build(key)
+    )
+    assert client.sync(min_interval=0) >= 0
+
+    sources = client._cache.counts_by_source()
+    assert "urlhaus" in sources, f"IOC source not preserved: {sources}"
+    assert sources["urlhaus"] == 1
+
+    # The long spelling must keep working too, so a hub on an older build syncs.
+    fake.publish(
+        Snapshot(
+            2,
+            hashes=[SHA_SEED],
+            iocs=[{"value": "dns2.example.invalid", "itype": "domain", "source": "otx"}],
+            created_at=datetime.now(UTC),
+        ).build(key)
+    )
+    assert client.sync(min_interval=0) >= 0
+    assert "otx" in client._cache.counts_by_source()
+
 
 def test_hostile_yara_archive_member_is_not_written(hub, key, tmp_path) -> None:  # noqa: ANN001
     """A traversal name in the pack must not escape the rules directory."""
@@ -567,5 +683,5 @@ def test_sync_never_raises(hub, key) -> None:  # noqa: ANN001
 
 def test_snapshot_name_traversal_is_refused(hub, key) -> None:  # noqa: ANN001
     client, fake, _ = hub
-    fake.pointer = {"version": 1, "snapshot": "../../etc", "channel": "stable"}
+    fake.pointer = {"latest": 1, "manifest": "snapshots/../../etc/manifest.json"}
     assert client.sync(min_interval=0) == -1
