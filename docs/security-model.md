@@ -69,6 +69,49 @@ The agent **never** listens on a non-loopback address. `pillar-api.service`
 hardcodes `--host 127.0.0.1`, and the unit comment says "Do not change to
 0.0.0.0."
 
+### 2.1 The hub boundary (optional)
+
+In `hub` mode the agent stops fetching from abuse.ch itself and installs a
+**signed snapshot** published by a Pillar Hub. That adds one inbound trust
+relationship, and it is the only case where the agent consumes data it did not
+fetch itself:
+
+```text
+   hub (publisher)                 client (this server)
+   ───────────────                 ────────────────────
+   build → qa → sign  ──────▶  manifest.json
+                               manifest.sig  ──▶ verify against PINNED keys
+                                                └─▶ only then read any field
+```
+
+| Boundary | Direction | Control |
+|---|---|---|
+| Hub → agent | outbound HTTPS (poll) | **ed25519 signature over the manifest, verified before a single field is interpreted**; the key set is pinned locally in `PILLAR_HUB_PUBKEYS` |
+| Hub bundle parts | inbound files | size + SHA-256 checked against the signed manifest; YARA archives treated as hostile (caps on uncompressed bytes and rule count; `..`, absolute members and symlinks refused) |
+| Hub snapshot → live state | local | staged in `hub/staging/v<N>/` and swapped by rename; the previous snapshot is kept |
+
+Three properties matter here:
+
+1. **The signature is checked first.** `verify_manifest()` validates the
+   signature and only then parses the closed schema, so a hostile manifest
+   cannot reach the parser that would interpret it. `check_acceptance()`
+   separately rejects rollback, expiry, an unknown schema, and a
+   `min_client_version` newer than the client.
+2. **`qa` is inside the signed bytes.** The benign-corpus measurement the hub
+   performed is part of what the signature covers, so a client is never trusting
+   an unauthenticated claim about rule quality.
+3. **An unreachable or invalid hub degrades, it does not fail.** A rejected or
+   unavailable bundle leaves the last good snapshot active, and the agent keeps
+   scanning, blocking and quarantining with what it already has. Health reports
+   "stale"; nothing stops serving pages.
+
+`cryptography` and `zstandard` are an **optional extra** (`pillar[hub]`) so
+`standalone` mode — the default — needs no new dependency. The hub task runs as
+the unprivileged `pillar` user, writes only under `/var/lib/pillar`, and never
+touches the privileged remediation helper.
+
+See [hub.md](hub.md) for the client settings and operator procedure.
+
 ---
 
 ## 3. Controls
