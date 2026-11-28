@@ -96,6 +96,16 @@ class FindingsDB:
         ("selinux_context", "TEXT"),
     )
 
+    #: Columns added for tiered rules (Phase 11). All nullable and additive: a
+    #: live server already has a populated ``pillar.db``, and the migration must
+    #: never rewrite or drop a row. Older rows keep ``NULL``, which reads back as
+    #: "rule origin unknown" rather than inventing a source.
+    _ADDED_FINDING_COLUMNS = (
+        ("rule_source", "TEXT"),
+        ("rule_tier", "TEXT"),
+        ("rule_license", "TEXT"),
+    )
+
     def _migrate(self) -> None:
         """Add columns introduced after a database was first created."""
         existing = {
@@ -106,21 +116,55 @@ class FindingsDB:
                 continue
             self._conn.execute(f"ALTER TABLE quarantine ADD COLUMN {column} {sql_type}")
 
+        finding_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(findings)").fetchall()
+        }
+        for column, sql_type in self._ADDED_FINDING_COLUMNS:
+            if column in finding_columns:
+                continue
+            # Nullable and no default: existing rows stay valid and untouched.
+            self._conn.execute(f"ALTER TABLE findings ADD COLUMN {column} {sql_type}")
+
     def close(self) -> None:
         self._conn.close()
 
     # --- findings ---
 
-    def save_finding(self, path: str, verdict: str, reasons: list[str], sha256: str | None, scan_type: str = "ondemand") -> int:
+    def save_finding(
+        self,
+        path: str,
+        verdict: str,
+        reasons: list[str],
+        sha256: str | None,
+        scan_type: str = "ondemand",
+        *,
+        rule_source: str | None = None,
+        rule_tier: str | None = None,
+        rule_license: str | None = None,
+    ) -> int:
         cur = self._conn.execute(
-            "INSERT INTO findings (ts, path, verdict, reasons, sha256, scan_type) VALUES (?, ?, ?, ?, ?, ?)",
-            (int(time.time()), path, verdict, json.dumps(reasons), sha256, scan_type),
+            "INSERT INTO findings (ts, path, verdict, reasons, sha256, scan_type, "
+            "rule_source, rule_tier, rule_license) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(time.time()),
+                path,
+                verdict,
+                json.dumps(reasons),
+                sha256,
+                scan_type,
+                rule_source,
+                rule_tier,
+                rule_license,
+            ),
         )
         self._conn.commit()
         return cur.lastrowid or 0
 
     def recent_findings(self, limit: int = 100, verdict: str | None = None) -> list[dict]:
-        sql = "SELECT id, ts, path, verdict, reasons, sha256, scan_type FROM findings"
+        sql = (
+            "SELECT id, ts, path, verdict, reasons, sha256, scan_type, "
+            "rule_source, rule_tier, rule_license FROM findings"
+        )
         params: tuple = ()
         if verdict:
             sql += " WHERE verdict = ?"
@@ -132,6 +176,7 @@ class FindingsDB:
             {
                 "id": r[0], "ts": r[1], "path": r[2], "verdict": r[3],
                 "reasons": json.loads(r[4]), "sha256": r[5], "scan_type": r[6],
+                "rule_source": r[7], "rule_tier": r[8], "rule_license": r[9],
             }
             for r in rows
         ]

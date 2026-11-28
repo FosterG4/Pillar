@@ -51,7 +51,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from pillar.intel.cache import IntelCache
 from pillar.logging_setup import get_logger
@@ -135,6 +135,15 @@ class ScanResult:
     yara_rules: list[str] = field(default_factory=list)
     heuristic_hits: list[str] = field(default_factory=list)
     duration_ms: int = 0
+    #: Where the matching YARA rules came from. ``rule_source`` is ``None`` for
+    #: Pillar's own rules (and for a pack installed without an index).
+    rule_source: str | None = None
+    #: ``core`` or ``extended``; the trust level the policy layer acts on.
+    rule_tier: str = "core"
+    #: SPDX identifier of the source's licence, when the index declared one.
+    rule_license: str | None = None
+    #: Attribution string for display, when the index declared one.
+    rule_attribution: str | None = None
 
 
 class Scanner:
@@ -153,6 +162,29 @@ class Scanner:
         self._follow_symlinks = follow_symlinks
         self._lookup: HashLookup | None = None
         self._lookup_built_at: float = 0.0
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Any,
+        cache: IntelCache,
+        yara_engine: YaraEngine | None = None,
+    ) -> Scanner:
+        """Build a scanner from :class:`~pillar.config.Settings`.
+
+        Keeps the engine's file-type gate and the scanner's limits in one place,
+        so the CLI, the API and the watcher cannot drift apart.
+        """
+        engine = yara_engine or YaraEngine(
+            settings.resolved_yara_rules_dir,
+            extended_rule_file_types=settings.rules_file_types,
+        )
+        return cls(
+            cache,
+            engine,
+            max_file_size_mb=settings.max_file_size_mb,
+            heuristics_enabled=settings.heuristics_enabled,
+        )
 
     def reload(self, yara_rules_dir: Path | None = None) -> bool:
         """Pick up new YARA rules and force a hash-lookup rebuild.
@@ -228,10 +260,32 @@ class Scanner:
 
         # 2. YARA
         if self._yara.available:
-            for m in self._yara.scan_file(path):
+            # External-pack rules only run on the file types they are written
+            # for; every other type still gets the built-in webshell rules.
+            allow_external = self._yara.scan_allowed(path)
+            # ``core`` wins over ``extended`` when both fire on one file: the
+            # cautious tier must not downgrade a rule the hub proved safe.
+            best_tier: str | None = None
+            for m in self._yara.scan_file_for_type(path, allow_external=allow_external):
                 result.yara_rules.append(m.rule)
-                result.reasons.append(f"YARA rule {m.rule}")
+                origin = self._yara.origin_for_namespace(m.namespace)
+                if result.rule_source is None and origin.source is not None:
+                    result.rule_source = origin.source
+                    result.rule_license = origin.license
+                    result.rule_attribution = origin.attribution
+                if origin.tier == "core":
+                    best_tier = "core"
+                elif best_tier is None:
+                    best_tier = "extended"
+                detail = f"YARA rule {m.rule}"
+                if origin.source is not None:
+                    detail += f" (source {origin.source}, tier {origin.tier}"
+                    if origin.license:
+                        detail += f", license {origin.license}"
+                    detail += ")"
+                result.reasons.append(detail)
             if result.yara_rules:
+                result.rule_tier = best_tier or "core"
                 strong_evidence = True
 
         # 3. heuristics: aggregated, never strong on their own.

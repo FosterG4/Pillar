@@ -23,7 +23,6 @@ from pillar.remediation.quarantine import QuarantineVault
 from pillar.remediation.wordpress import WordPressRemediator
 from pillar.scanner.pipeline import Scanner, Verdict
 from pillar.scanner.watcher import Watcher
-from pillar.scanner.yara_engine import YaraEngine
 
 app = typer.Typer(help="Pillar — antimalware & WAF for cPanel servers", no_args_is_help=True)
 intel_app = typer.Typer(help="Threat intel feed management")
@@ -279,13 +278,10 @@ def watch(
             )
             raise typer.Exit(code=2)
 
-    scanner = Scanner(
-        cache,
-        YaraEngine(settings.resolved_yara_rules_dir),
-        max_file_size_mb=settings.max_file_size_mb,
-        heuristics_enabled=settings.heuristics_enabled,
+    scanner = Scanner.from_settings(settings, cache)
+    engine = PolicyEngine(
+        mode=effective_mode, extended_action=settings.rules_extended_action
     )
-    engine = PolicyEngine(mode=effective_mode)
     executor = _build_executor(
         settings, vault, scanner, dry_run=effective_mode == "detect-only"
     )
@@ -309,12 +305,29 @@ def watch(
         )
         for reason in result.reasons:
             typer.echo(f"    - {reason}")
-        db.save_finding(str(target), result.verdict.value, result.reasons, sha, scan_type="realtime")
+        db.save_finding(
+            str(target),
+            result.verdict.value,
+            result.reasons,
+            sha,
+            scan_type="realtime",
+            rule_source=result.rule_source,
+            rule_tier=result.rule_tier,
+            rule_license=result.rule_license,
+        )
         decision = engine.decide(result, owner=owner)
         typer.echo(f"    policy: {engine.explain(decision)}")
         outcome = executor.execute(
             decision,
-            {"path": str(target), "sha256": sha, "reasons": result.reasons, "owner": owner},
+            {
+                "path": str(target),
+                "sha256": sha,
+                "reasons": result.reasons,
+                "owner": owner,
+                "rule_source": result.rule_source,
+                "rule_tier": result.rule_tier,
+                "rule_license": result.rule_license,
+            },
         )
         for action, res in outcome.items():
             mark = "ok" if res["success"] else "--"
@@ -389,13 +402,10 @@ def scan(
 ) -> None:
     """Scan a file or directory tree and apply the configured policy."""
     settings, cache, db, vault = _ctx()
-    engine = PolicyEngine(mode=mode or settings.mode)
-    scanner = Scanner(
-        cache,
-        YaraEngine(settings.resolved_yara_rules_dir),
-        max_file_size_mb=settings.max_file_size_mb,
-        heuristics_enabled=settings.heuristics_enabled,
+    engine = PolicyEngine(
+        mode=mode or settings.mode, extended_action=settings.rules_extended_action
     )
+    scanner = Scanner.from_settings(settings, cache)
     # --quarantine forces the vault action on, overriding detect-only's dry run.
     executor = _build_executor(
         settings,
@@ -422,10 +432,29 @@ def scan(
         for reason in r.reasons:
             typer.echo(f"    - {reason}")
         sha = _file_sha256(Path(r.path))
-        db.save_finding(r.path, r.verdict.value, r.reasons, sha)
+        db.save_finding(
+            r.path,
+            r.verdict.value,
+            r.reasons,
+            sha,
+            rule_source=r.rule_source,
+            rule_tier=r.rule_tier,
+            rule_license=r.rule_license,
+        )
         decision = engine.decide(r, owner=owner)
         typer.echo(f"    policy: {engine.explain(decision)}")
-        outcome = executor.execute(decision, {"path": r.path, "sha256": sha, "reasons": r.reasons, "owner": owner})
+        outcome = executor.execute(
+            decision,
+            {
+                "path": r.path,
+                "sha256": sha,
+                "reasons": r.reasons,
+                "owner": owner,
+                "rule_source": r.rule_source,
+                "rule_tier": r.rule_tier,
+                "rule_license": r.rule_license,
+            },
+        )
         for action, res in outcome.items():
             mark = "ok" if res["success"] else "--"
             typer.echo(f"    action {action}: [{mark}] {res['detail']}")
@@ -584,6 +613,54 @@ def intel_status() -> None:
             hub_health = client.health()
         except Exception as exc:  # noqa: BLE001 - status must never fail hard
             hub_health = {"error": str(exc)}
+    # Tiered rule pack: which sources are installed, at what tier, how big, and
+    # whether the index agrees with the files on disk. This is the operator's
+    # only view of rule provenance -- /findings shows it per finding, but not
+    # what the pack as a whole contains.
+    rules_dir = settings.resolved_yara_rules_dir
+    rule_pack: dict[str, Any] = {
+        "installed": False,
+        "generated_at": "",
+        "sources": [],
+        "warnings": [],
+    }
+    try:
+        from pillar.scanner.rulepack import pack_summary, verify_summary
+        from pillar.scanner.yara_engine import YaraEngine
+
+        rule_pack.update(pack_summary(rules_dir))
+        engine = YaraEngine(rules_dir, extended_rule_file_types=settings.rules_file_types)
+        rule_pack["rule_files"] = engine.rule_file_count
+        rule_pack["skipped"] = engine.skipped_count
+        rule_pack["compiled_rules"] = engine.rule_count
+        rule_pack["available"] = engine.available
+        rule_pack["warnings"] = verify_summary(engine, engine.pack)
+        rule_pack["file_types"] = sorted(engine.file_types)
+        rule_pack["extended_action"] = settings.rules_extended_action
+        # Spell out the consequence of a missing index instead of leaving the
+        # operator to infer it from `installed: false`. A Phase-10-era client
+        # carries ~2,017 flat rules with no INDEX.json; those rules still match
+        # and still produce findings, but they are report-only because there is
+        # no provenance to justify an automatic quarantine. Without this line the
+        # change looks like "YARA stopped working".
+        external_rules = engine.rule_file_count
+        if engine.pack is None:
+            rule_pack["provenance"] = (
+                "unavailable: no INDEX.json next to the installed rules, so every "
+                f"external rule ({external_rules} file(s)) is report-only "
+                "(tier extended). Built-in Pillar rules are unaffected. "
+                "Remedy: 'pillar intel sync' with a snapshot that carries INDEX.json."
+            )
+            if external_rules and settings.rules_extended_action != "quarantine":
+                rule_pack.setdefault("warnings", []).append(
+                    f"{external_rules} external rule file(s) have no tier metadata; "
+                    "matches are reported, not auto-quarantined "
+                    "(PILLAR_RULES_EXTENDED_ACTION=quarantine to override)"
+                )
+        else:
+            rule_pack["provenance"] = "indexed: tiers come from INDEX.json"
+    except Exception as exc:  # noqa: BLE001 - status must never fail hard
+        rule_pack["error"] = str(exc)
     typer.echo(
         json.dumps(
             {
@@ -595,7 +672,8 @@ def intel_status() -> None:
                 "counts": cache.counts_by_source(),
                 "sync_state": cache.sync_state(),
                 "feed_files": feeds,
-                "yara_rules_dir": str(settings.resolved_yara_rules_dir),
+                "yara_rules_dir": str(rules_dir),
+                "rule_pack": rule_pack,
             },
             indent=2,
             default=str,

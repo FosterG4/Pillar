@@ -221,16 +221,28 @@ Response `200`:
     {
       "path": "/home/alice/public_html/x.php",
       "verdict": "malicious",
-      "reasons": ["known-bad hash (sha256) in threat intel"],
-      "yara_rules": [],
+      "reasons": ["YARA rule Core_Source_Hit (source core-source, tier core, license DRL-1.1)"],
+      "yara_rules": ["Core_Source_Hit"],
       "heuristic_hits": [],
       "duration_ms": 12,
       "sha256": null,
+      "rule_source": "core-source",
+      "rule_tier": "core",
+      "rule_license": "DRL-1.1",
       "quarantined": null
     }
   ]
 }
 ```
+
+`rule_source` / `rule_tier` / `rule_license` describe **where the matching YARA
+rule came from**, so a caller can judge how much to trust the finding.
+`rule_source` is `null` for Pillar's own rules and for any rule the index does
+not claim, but the two are **not** equivalent: Pillar's own rules
+(namespace `pillar_builtin`) are `rule_tier: "core"`, while an unclaimed
+namespace — a legacy flat pack with no `INDEX.json`, or a source the index
+dropped — is `rule_tier: "extended"`. A match from an `extended`-tier rule is
+reported, not auto-quarantined, unless `PILLAR_RULES_EXTENDED_ACTION=quarantine`.
 
 | Status | When |
 |---|---|
@@ -310,13 +322,20 @@ Response `200`:
       "ts": 1717000000,
       "path": "/home/alice/public_html/x.php",
       "verdict": "malicious",
-      "reasons": ["known-bad hash (sha256) in threat intel"],
+      "reasons": ["YARA rule Core_Source_Hit (source core-source, tier core, license DRL-1.1)"],
       "sha256": "3f2a…",
-      "scan_type": "ondemand"
+      "scan_type": "ondemand",
+      "rule_source": "core-source",
+      "rule_tier": "core",
+      "rule_license": "DRL-1.1"
     }
   ]
 }
 ```
+
+`rule_source`, `rule_tier` and `rule_license` are `null` for a finding written
+before this field existed (the columns were added by an additive migration, so
+old rows keep their data and simply report no origin) and for a built-in rule.
 
 | Status | When |
 |---|---|
@@ -428,10 +447,27 @@ Response `200`:
       "path": "/var/lib/pillar/yara-rules",
       "sha256": "…",
       "size": 2147483,
-      "items": 1987,
+      "items": 214,
       "fetched_at": 1717000100
     }
-  ]
+  ],
+  "rule_pack": {
+    "installed": true,
+    "generated_at": "2026-11-29T00:00:00Z",
+    "rule_files": 214,
+    "skipped": 0,
+    "sources": [
+      {
+        "id": "signature-base",
+        "ref": "1ac3a0b7f2d1",
+        "tier": "core",
+        "license": "DRL-1.1",
+        "attribution": "Florian Roth / Nextron Systems",
+        "files": 13,
+        "rules": 402
+      }
+    ]
+  }
 }
 ```
 
@@ -443,6 +479,17 @@ relabelling everything `hub` — otherwise the per-source numbers would be a lie
 the four artifacts a snapshot installs — `hub_waf_rules`, `hub_waf_rules_c`,
 `hub_ml_model`, `hub_yara_rules` — with the checksum and size of each, so an
 operator can see exactly what is on disk.
+
+`rule_pack` describes the **installed tiered YARA pack**, read from the
+snapshot's `INDEX.json` (which sits beside the rules). `installed` is `false`
+when there is no index — a client with no hub, or a snapshot from before
+tiering — which is a normal state, not an error; while it is `false` every
+external rule is treated as `extended` (report-only), because there is no
+provenance to trust. `tier` is `core` (hub-proven clean, may be
+auto-quarantined) or `extended` (reported only, unless
+`PILLAR_RULES_EXTENDED_ACTION=quarantine`). `ref` is the short commit sha the
+source was pinned to. `rule_files` and `skipped` come from the live engine, so
+they describe what was actually compiled rather than what the index claims.
 
 | Status | When |
 |---|---|

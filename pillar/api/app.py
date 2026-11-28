@@ -45,6 +45,8 @@ from pillar.api.schemas import (
     QuarantineRecordModel,
     QuarantineResponse,
     RestoreResponse,
+    RulePackModel,
+    RuleSourceModel,
     ScanRequest,
     ScanResponse,
     ScanResultModel,
@@ -70,6 +72,7 @@ from pillar.api.schemas import (
 from pillar.api.watch_registry import WatchRegistry, WatchRegistryError
 from pillar.config import Settings, load_settings
 from pillar.logging_setup import get_logger, setup_logging
+from pillar.scanner.rulepack import RulePack
 
 log = get_logger(__name__)
 
@@ -274,6 +277,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             list(result.reasons),
                             sha,
                             scan_type="api",
+                            rule_source=result.rule_source,
+                            rule_tier=result.rule_tier,
+                            rule_license=result.rule_license,
                         )
                     except Exception:
                         log.exception("failed to persist a finding for %s", result.path)
@@ -286,6 +292,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     heuristic_hits=list(getattr(result, "heuristic_hits", []) or []),
                     duration_ms=int((time.monotonic() - started) * 1000),
                     sha256=sha,
+                    rule_source=result.rule_source,
+                    rule_tier=result.rule_tier,
+                    rule_license=result.rule_license,
                 )
             )
 
@@ -720,8 +729,9 @@ def _registry(state: AppState) -> WatchRegistry:
 
 def _intel_payload(state: AppState) -> IntelResponse:
     """Build the intel payload, tolerating a missing cache."""
+    rule_pack = _rule_pack_model(state)
     if state.cache is None:
-        return IntelResponse(counts={}, sync_state=[], feed_files=[])
+        return IntelResponse(counts={}, sync_state=[], feed_files=[], rule_pack=rule_pack)
 
     sync_state = [
         IntelSyncStateModel(feed=feed, last_sync=last_sync, items=items)
@@ -749,7 +759,32 @@ def _intel_payload(state: AppState) -> IntelResponse:
         counts=state.cache.counts_by_source(),
         sync_state=sync_state,
         feed_files=feed_files,
+        rule_pack=rule_pack,
     )
+
+
+def _rule_pack_model(state: AppState) -> RulePackModel:
+    """Summary of the installed tiered YARA pack, tolerant of a missing directory.
+
+    The tier/licence attribution lives in the snapshot's ``INDEX.json``, which is
+    installed next to the rules. Building this from the engine when it exists
+    keeps the counts the operator sees identical to what is actually compiled.
+    """
+    try:
+        pack = RulePack.load(state.settings.resolved_yara_rules_dir)
+        if pack is None:
+            return RulePackModel(installed=False)
+        engine = getattr(state.scanner, "_yara", None) if state.scanner is not None else None
+        return RulePackModel(
+            installed=True,
+            generated_at=pack.generated_at,
+            rule_files=int(getattr(engine, "rule_file_count", 0) or 0),
+            skipped=int(getattr(engine, "skipped_count", 0) or 0),
+            sources=[RuleSourceModel(**entry) for entry in pack.summary()],
+        )
+    except Exception:  # noqa: BLE001 - a status page must never 500 on this
+        log.exception("could not summarise the installed rule pack")
+        return RulePackModel(installed=False)
 
 
 def _ml_status(state: AppState) -> MlStatusResponse:

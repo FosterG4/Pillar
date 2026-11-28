@@ -49,7 +49,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from pillar.config import Mode
+from pillar.config import ExtendedRuleAction, Mode
 from pillar.logging_setup import get_logger
 from pillar.remediation.quarantine import QuarantineVault
 from pillar.scanner.pipeline import ScanResult, Verdict
@@ -78,11 +78,29 @@ class PolicyDecision:
 
 
 class PolicyEngine:
-    """Decide the action list for a scan result under the effective mode."""
+    """Decide the action list for a scan result under the effective mode.
 
-    def __init__(self, mode: Mode = "detect-only", per_user: dict[str, Mode] | None = None) -> None:
+    Tiered rules add one rule to the verdict policy: a match that came **only**
+    from an ``extended``-tier rule is reported, never acted on automatically,
+    unless the operator opts in with ``PILLAR_RULES_EXTENDED_ACTION=quarantine``.
+
+    The reasoning is the same one behind the P0-4 policy: an automatic
+    quarantine deletes a customer's file, so it may only be triggered by
+    evidence whose quality the hub actually vouched for. ``extended`` means
+    "known upstream source, not proven clean against the benign corpus", which
+    is precisely the class of rule that produces false positives on hosting
+    boxes. A confirmed hash or a ``core`` rule keeps today's behaviour.
+    """
+
+    def __init__(
+        self,
+        mode: Mode = "detect-only",
+        per_user: dict[str, Mode] | None = None,
+        extended_action: ExtendedRuleAction = "report",
+    ) -> None:
         self._mode: Mode = mode
         self._per_user: dict[str, Mode] = dict(per_user or {})
+        self._extended_action: ExtendedRuleAction = extended_action
 
     def _mode_for(self, owner: str | None) -> tuple[Mode, bool]:
         """Return the effective mode for *owner* and whether it was overridden."""
@@ -109,6 +127,14 @@ class PolicyEngine:
             return PolicyDecision(verdict=verdict.value, actions=[Action.LOG], notify=notify, reason=reason)
 
         if verdict is Verdict.MALICIOUS:
+            downgrade = self._extended_report_only(scan_result)
+            if downgrade is not None:
+                return PolicyDecision(
+                    verdict=verdict.value,
+                    actions=[Action.LOG],
+                    notify=True,
+                    reason=downgrade,
+                )
             actions = [
                 Action.LOG,
                 Action.CLEAN,
@@ -126,6 +152,31 @@ class PolicyEngine:
             return PolicyDecision(verdict=verdict.value, actions=[Action.LOG], notify=True, reason=reason)
         reason = f"active mode ({scope}): clean verdict is logged only"
         return PolicyDecision(verdict=verdict.value, actions=[Action.LOG], notify=False, reason=reason)
+
+    def _extended_report_only(self, scan_result: ScanResult) -> str | None:
+        """Reason string when a match must stay report-only under the tier policy.
+
+        Returns ``None`` when the finding may be remediated. A confirmed hash
+        always may: it is exact evidence regardless of which rule also matched,
+        so it is checked first and is never downgraded by rule provenance.
+
+        Only an explicit ``core`` tier is allowed to act. Anything else --
+        ``extended``, a tier a future hub invents, a missing value -- is
+        reported instead. Failing safe here matters: the alternative is deleting
+        a customer's file because a tier string was not recognised.
+        """
+        if self._extended_action == "quarantine":
+            return None
+        if scan_result.matched_hash_type:
+            # An exact hash hit is its own evidence and outranks rule tier.
+            return None
+        if scan_result.rule_tier == "core":
+            return None
+        source = scan_result.rule_source or "an extended-tier source"
+        return (
+            f"extended-tier rule from {source} matched: reported only "
+            "(set PILLAR_RULES_EXTENDED_ACTION=quarantine to remediate automatically)"
+        )
 
     def explain(self, decision: PolicyDecision) -> str:
         """Return a one-line human-readable summary for logs and UI."""

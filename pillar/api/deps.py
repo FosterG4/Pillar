@@ -179,7 +179,10 @@ def build_state(settings: Settings) -> AppState:
         log.exception("failed to open the findings/intel database")
 
     try:
-        yara = YaraEngine(settings.resolved_yara_rules_dir)
+        yara = YaraEngine(
+            settings.resolved_yara_rules_dir,
+            extended_rule_file_types=settings.rules_file_types,
+        )
         state.yara_available = yara.available
         if state.cache is not None:
             state.scanner = Scanner(

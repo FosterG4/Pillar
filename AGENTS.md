@@ -59,6 +59,7 @@ the Known gaps section.
 | 8 | Active-mode safety + privilege split (P0/P1 from review) | ✅ done |
 | 9 | WHM/cPanel integration, cleaner safety gate, hub client (H4/H5/H6) | ✅ done — hub client proven against a real published snapshot |
 | 10 | **Standalone feed mode removed** — the hub is the only intel source | ✅ done |
+| 11 | **Tiered YARA rules from the hub** — per-source pack, rule origin in findings, only `pillar_builtin` is `core` (unknown provenance is `extended`/report-only) | ✅ done — client half; the hub half ships `INDEX.json` in `yara-rules.tar.zst` |
 
 Phase 10 deleted the five upstream feed clients and their tests, the `fetch`
 helper, and every setting that configured them. The scheduler now has exactly one
@@ -90,8 +91,11 @@ path synced nothing). Three defects found while doing it, all fixed and pinned:
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 1049 tests (941 unit + 108 integration); 1032 passed, 17 skipped.**
-ruff clean, mypy clean (39 files), deploy 140/140, WHM 24/24, user-plugin 54/54,
+**Gate: 1198 tests (1090 unit + 108 integration); 1073 passed, 17 skipped**
+(unit suite, `--ignore=tests/integration`). The hub handoff fixture
+`tests/fixtures/sample-yara-rules.tar.zst` is present, so the cross-repo tests in
+`tests/test_rulepack_hub_fixture.py` run rather than skip.
+ruff clean, mypy clean (38 files), deploy 140/140, WHM 24/24, user-plugin 54/54,
 PHP sensor 37/37, phpt 11/11, 110 hook assertions.
 
 **Install paths verified end to end on real hosts, not just unit-tested:**

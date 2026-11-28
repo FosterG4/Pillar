@@ -43,7 +43,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import zstandard
@@ -85,6 +85,103 @@ LEGACY_FEED_NAMES = (
     "mb_batch_hourly",
     "mb_batch_daily",
 )
+
+#: Rule-file suffixes accepted from the pack.
+_YARA_RULE_SUFFIXES = (".yar", ".yara")
+
+#: Non-rule members a pack is allowed to carry. ``INDEX.json`` holds the tier,
+#: licence and attribution (HC-3); ``NOTICE.txt`` holds the per-source
+#: attribution text. Everything else is refused rather than written to disk.
+_PACK_METADATA_FILES = frozenset({"INDEX.json", "NOTICE.txt"})
+
+#: The single top-level directory inside the archive, before validation strips it.
+_PACK_PREFIX = "yara-rules"
+
+#: Windows drive-letter prefixes, rejected explicitly so a member name cannot
+#: turn into an absolute path when the client happens to run on Windows.
+_DRIVE_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
+
+
+#: Windows reserved device names. Legal as POSIX filenames but hostile on
+#: Windows, where ``CON``/``NUL``/``COM1`` resolve to a device rather than a
+#: directory entry and a trailing dot or space is silently stripped (so ``a.``
+#: and ``a`` become the same file). The production client is Linux, so this is
+#: a development-environment tidiness check, not a security boundary -- the
+#: containment check described below is the real guarantee.
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{index}" for index in range(1, 10)}
+    | {f"lpt{index}" for index in range(1, 10)}
+)
+
+
+def _is_reserved_component(part: str) -> bool:
+    """True for a component Windows would reinterpret (device name or trimmed)."""
+    stem = part.split(".", 1)[0].lower()
+    if part != part.rstrip(" ."):
+        return True
+    return stem in _WINDOWS_RESERVED_NAMES
+
+
+def _safe_member_path(name: str) -> PurePosixPath | None:
+    """Normalise a tar member name to a safe path relative to the pack root.
+
+    Returns ``None`` for anything that must not be written: an absolute name, a
+    Windows drive letter, a backslash, a reserved device name, or an
+    empty/``.``/``..`` component. The leading ``yara-rules/`` directory is
+    stripped so the destination directory plays that role.
+
+    This runs **before** any path is joined, so a hostile name never reaches
+    ``destination / name`` at all. It is defence in depth: the caller
+    additionally resolves the target and requires it to stay inside the extract
+    root, and *that* containment check is the real guarantee. This function can
+    only refuse more names, never allow an escape.
+    """
+    if not name or "\x00" in name:
+        return None
+    # A tar may use either separator; accept only the POSIX one.
+    if "\\" in name:
+        log.warning("hub: refusing YARA pack member with a backslash: %r", name)
+        return None
+    normalised = name.replace("//", "/")
+    if normalised.startswith("/"):
+        log.warning("hub: refusing absolute YARA pack member: %r", name)
+        return None
+    parts = [part for part in normalised.split("/") if part]
+    if not parts:
+        return None
+    if any(part in (".", "..") for part in parts):
+        log.warning("hub: refusing YARA pack member with a traversal component: %r", name)
+        return None
+    if parts[0] == _PACK_PREFIX:
+        parts = parts[1:]
+    if not parts:
+        return None
+    # Re-check every remaining component: stripping yara-rules/ can expose a
+    # hostile first component (``yara-rules/../x`` is caught above, but
+    # ``yara-rules/C:/x`` is only visible once the prefix is gone).
+    if any(part in (".", "..") for part in parts):
+        return None
+    for part in parts:
+        if len(part) >= 2 and part[0].lower() in _DRIVE_LETTERS and part[1] == ":":
+            log.warning("hub: refusing YARA pack member with a drive letter: %r", name)
+            return None
+        if _is_reserved_component(part):
+            log.warning("hub: refusing YARA pack member with a reserved component: %r", name)
+            return None
+    return PurePosixPath(*parts)
+
+
+def _is_allowed_pack_member(relative: PurePosixPath) -> bool:
+    """Whether *relative* is a rule file, ``INDEX.json`` or ``NOTICE.txt``.
+
+    The metadata files live at the pack root, not inside a source directory, so
+    their location is checked too: a ``NOTICE.txt`` inside ``<source>/`` is not
+    a pack-level metadata file.
+    """
+    if relative.name in _PACK_METADATA_FILES:
+        return len(relative.parts) == 1
+    return relative.name.endswith(_YARA_RULE_SUFFIXES)
 
 
 class HubError(Exception):
@@ -693,34 +790,87 @@ class HubClient:
             log.warning("hub: could not record artifact %s: %s", feed, exc)
 
     def _extract_yara(self, archive: Path, destination: Path) -> int:
-        """Extract the YARA pack with the hostile-archive guards."""
+        """Extract the YARA pack with the hostile-archive guards.
+
+        The pack is **not** flat: it carries ``yara-rules/`` then one directory
+        per source (``H0-CONTRACT.md`` §2 HC-2), plus ``INDEX.json`` and
+        ``NOTICE.txt``. Two defects lived here, both silent:
+
+        * the member filter only accepted ``.yar``/``.yara``, so ``INDEX.json``
+          and ``NOTICE.txt`` -- where the tier, licence and attribution live --
+          never reached the client, and every consumer fell back to "no index";
+        * every path component was thrown away with ``os.path.basename()``, so
+          two sources shipping the same basename overwrote each other.
+
+        Removing that flatten is *not* a local change: the basename was, by
+        accident, the only thing stopping a member named ``../../etc/passwd``
+        from being written outside the directory. So the relative path is now
+        preserved **and** every member is validated first:
+
+        1. reject absolute names, drive letters and backslashes;
+        2. reject empty, ``.`` and ``..`` components;
+        3. strip the leading archive directory (``yara-rules/``);
+        4. reject anything still not a rule file, ``INDEX.json`` or ``NOTICE.txt``;
+        5. resolve the target and require it to stay inside *destination*.
+
+        The caps (member count, rule count, uncompressed bytes) apply to the
+        whole archive as before, and extraction still happens into the caller's
+        staging directory, never the live one.
+        """
         raw = zstandard.ZstdDecompressor().decompress(
             archive.read_bytes(), max_output_size=MAX_UNCOMPRESSED_BYTES
         )
         with tempfile.NamedTemporaryFile(suffix=".tar", delete=False) as handle:
             handle.write(raw)
             tar_path = Path(handle.name)
+        resolved_root = destination.resolve()
         try:
             with tarfile.open(tar_path) as tar:
                 members = tar.getmembers()
                 if len(members) > MAX_ARCHIVE_MEMBERS:
                     raise HubError(f"YARA pack has too many members ({len(members)})")
-                rules = [m for m in members if m.isfile() and m.name.endswith((".yar", ".yara"))]
+                # Symlinks, hardlinks and directory members are excluded here:
+                # only regular files are ever written.
+                files = [m for m in members if m.isfile()]
+                rules = [m for m in files if m.name.endswith(_YARA_RULE_SUFFIXES)]
                 if len(rules) > MAX_RULES:
                     raise HubError(f"YARA pack has too many rules ({len(rules)})")
                 written = 0
-                for member in rules:
-                    name = os.path.basename(member.name)
-                    if not name or name.startswith("."):
+                for member in files:
+                    relative = _safe_member_path(member.name)
+                    if relative is None:
+                        continue
+                    if relative.name.startswith("."):
+                        continue
+                    if not _is_allowed_pack_member(relative):
+                        log.warning("hub: ignoring unexpected member %r in the YARA pack", member.name)
                         continue
                     if member.size > MAX_UNCOMPRESSED_BYTES:
+                        continue
+                    target = destination / relative
+                    # Compare resolved paths, not strings: a staging directory
+                    # under a symlinked /var/lib would defeat a string prefix.
+                    try:
+                        resolved_target = target.resolve()
+                        resolved_target.relative_to(resolved_root)
+                    except (OSError, ValueError):
+                        log.warning(
+                            "hub: refusing YARA pack member that escapes the rules "
+                            "directory: %r",
+                            member.name,
+                        )
                         continue
                     extracted = tar.extractfile(member)
                     if extracted is None:
                         continue
-                    (destination / name).write_bytes(extracted.read())
+                    resolved_target.parent.mkdir(parents=True, exist_ok=True)
+                    resolved_target.write_bytes(extracted.read())
                     written += 1
-                log.info("hub: installed %d YARA rule file(s)", written)
+                log.info(
+                    "hub: installed %d YARA pack file(s) (%d rule file(s))",
+                    written,
+                    len(rules),
+                )
         finally:
             tar_path.unlink(missing_ok=True)
         return written

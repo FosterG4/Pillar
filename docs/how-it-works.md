@@ -351,14 +351,82 @@ The install is a staged extract plus a directory swap:
 A reader therefore never sees a mixed or half-written directory, and **a failed
 extraction leaves the previous rules untouched** — a bad snapshot cannot disarm a
 working client. Extraction is also treated as hostile input: caps on uncompressed
-size, member count and rule count, archive paths flattened to bare filenames, and
-dotfiles skipped. A compromised hub must not be able to fill a client's disk or
+size, member count and rule count, every member path validated (absolute paths,
+drive letters, backslashes, `..`/empty/`.` components and Windows-reserved names
+are refused), and the resolved target required to stay inside the extract root.
+Dotfiles are skipped. A compromised hub must not be able to fill a client's disk or
 write outside the rules directory.
 
 **The built-in PHP/webshell rules are always merged in.** They are compiled
-alongside whatever pack is on disk, never replaced by it. A hub's public rule set
-is largely Windows-PE malware; on a hosting server the rules that decide most
-findings are the PHP webshell ones, and those must never be displaced.
+alongside whatever pack is on disk, never replaced by it — and they are compiled
+as a **separate unit**, so a duplicate rule name or a malformed file inside a
+third-party pack cannot discard them. A hub's public rule set is largely
+Windows-PE malware; on a hosting server the rules that decide most findings are
+the PHP webshell ones, and those must never be displaced.
+
+### 3.7 Tiered third-party rules and rule origin
+
+The pack is **not flat**: each source gets its own directory, and the snapshot
+carries an `INDEX.json` describing it.
+
+```
+<state_dir>/yara-rules/
+  INDEX.json                       # generated_at + one entry per source
+  NOTICE.txt                       # attribution text
+  <source_id>/<original path>.yar  # the rules themselves
+```
+
+`INDEX.json` is the only place the trust level lives, and it is read from the
+**same directory** the rules were extracted into, so a stale index from an older
+snapshot can never describe files that are no longer installed. Per source it
+carries `id`, `ref` (pinned commit sha), `license`, `attribution`, `tier`
+(`core`/`extended`) and the `sha256` + `rule_count` of every file.
+
+Each file is compiled under the namespace `<source_id>/<basename>`. That key is
+what comes back on `YaraMatch.namespace`, which makes it the transport for
+`rule_source`: the engine maps namespace → source → tier/licence/attribution. It
+also means two sources that both ship `php.yar` no longer collide — the old
+code namespaced by file stem, so the second silently replaced the first.
+
+| Tier | Meaning | What it may do |
+|---|---|---|
+| `core` | The hub measured zero benign-corpus hits for the source. | Clean/quarantine automatically, unchanged. |
+| `extended` | Real upstream source, not proven clean. | **Reported only** by default (`PILLAR_RULES_EXTENDED_ACTION=report`). |
+| `pillar_builtin` | Pillar's own rules; the **only** name that is trusted without an index entry. | `core`; always compiled. |
+| *unknown* | A rule file whose namespace no index entry claims — a legacy flat pack with no `INDEX.json`, or a source the index dropped. | `extended` (report-only). Unknown provenance is never trusted. |
+
+A **confirmed threat-intel hash always outranks rule provenance**: an exact hash
+hit is its own evidence, so it is never downgraded because an `extended` rule
+also matched. Loading is fail-safe — only an explicit `core` tier may act, so a
+tier string this client does not recognise is reported rather than quarantined,
+and an unclaimed namespace counts as `extended`, not `core`.
+
+**sha256 is verified per file.** A file whose content does not match the index is
+skipped and logged, never compiled: that is what stops a tampered or
+half-written rule from running.
+
+**External-pack rules do not run on every file.** They are written for web
+content, so they run only on the configured types
+(`PILLAR_RULES_FILE_TYPES`: PHP and its alternate handlers, JS/HTML, `.htaccess`,
+shell/Perl/Python, and ELF binaries by magic bytes). Pillar's built-in rules still
+run on everything. A few hundred PHP/WordPress rules over every image on the box
+was pure cost.
+
+There is no index after an older snapshot or on a client with no hub. The
+directory is then still loaded by walking it recursively, but **no tier
+information is attached and unknown provenance is never trusted**: every match
+from a file the index does not claim resolves to `extended` (report-only) with
+`rule_source = None`. Only the namespace `pillar_builtin` — Pillar's own rules —
+is `core`.
+
+That distinction is a safety boundary, not a lookup detail. A Phase-10-era
+client still carries ~2,017 flat YARAify files with no `INDEX.json` at all; if
+"no index" meant `core`, every one of those broad upstream rules would be
+eligible for automatic quarantine in `active` mode, which is exactly the
+mass-quarantine failure the hub's QA gate and denylist exist to prevent.
+
+An **empty** `yara-rules/` — the state of a client that has never synced — is a
+normal start-up: three built-in rules, no error.
 
 ### 3.7 Failure behaviour: fail open on updates, fail closed on unverified data
 
@@ -477,8 +545,10 @@ file event (inotify) or scheduled walk
 └───────────┬───────────┘
             ▼
 ┌───────────────────────┐
-│ 5. YARA               │  built-in PHP/webshell rules + the hub pack.
-│                       │  A YARA match → MALICIOUS.
+│ 5. YARA               │  built-in PHP/webshell rules + the hub pack,
+│                       │  loaded per source. A YARA match → MALICIOUS
+│                       │  and carries rule_source / rule_tier /
+│                       │  rule_license into the finding.
 └───────────┬───────────┘
             ▼
 ┌───────────────────────┐

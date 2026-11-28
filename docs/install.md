@@ -189,6 +189,23 @@ is `None`, the resolved path is shown.
 | `PILLAR_DB_PATH` | path | *(unset → `<state_dir>/pillar.db`)* | SQLite file holding indicators, findings, quarantine records and WAF events. |
 | `PILLAR_YARA_RULES_DIR` | path | *(unset → `<state_dir>/yara-rules`)* | Where the hub sync installs `.yar` files and where the scanner compiles from. After a sync it contains **exactly** the snapshot's rules. |
 
+#### Tiered YARA rules
+
+A hub snapshot publishes each rule source with a trust **tier** in its
+`INDEX.json`: `core` (the hub proved it produces no benign-corpus hits) or
+`extended` (a real upstream source, but not proven clean). The tier decides
+whether a match may be acted on automatically.
+
+| Variable | Type | Default | Meaning |
+|---|---|---|---|
+| `PILLAR_RULES_EXTENDED_ACTION` | `report` \| `quarantine` | `report` | What a match from an `extended`-tier rule may do in `active` mode. `report` records a finding for review; `quarantine` lets it behave like a `core` rule. A confirmed threat-intel hash is unaffected by this setting — exact evidence always outranks rule provenance. |
+| `PILLAR_RULES_FILE_TYPES` | list | `.php,.php3,.php4,.php5,.php7,.php8,.phtml,.pht,.phar,.inc,.js,.html,.htm,.xhtml,.shtml,.htaccess,.user.ini,.sh,.bash,.pl,.py,.cgi,elf` | File types the **external** rule pack runs on. Pillar's built-in webshell rules always run on every file. Empty means "scan every type with every rule", which is costlier. `elf` matches binaries by magic bytes, not by suffix, so a dropped binary under a misleading name is still inspected. |
+| `PILLAR_RULES_MAX_FAILED_FRACTION` | float | `0.25` | `pillar intel status` warns when more than this fraction of installed rule files fail sha256 verification or compilation. |
+
+Installed sources, their tiers and their licence are visible in
+`pillar intel status` (`rule_pack`), `GET /intel` (`rule_pack`) and on each
+finding (`rule_source`, `rule_tier`, `rule_license`).
+
 #### Machine learning
 
 | Variable | Type | Default | Meaning |

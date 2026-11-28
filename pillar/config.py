@@ -19,6 +19,20 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Mode = Literal["detect-only", "active"]
 
+#: What a match from an ``extended``-tier rule is allowed to do. ``report`` only
+#: records a finding; ``quarantine`` lets the normal active-mode policy run.
+ExtendedRuleAction = Literal["report", "quarantine"]
+
+#: Default file types external-pack rules run on. Defined here rather than
+#: imported from ``pillar.scanner.rulepack`` because ``pillar.scanner`` imports
+#: this module: a package-level import would be circular. ``rulepack`` keeps the
+#: parser and re-exports the same value, and a test asserts they stay identical.
+DEFAULT_RULE_FILE_TYPES = (
+    ".php,.php3,.php4,.php5,.php7,.php8,.phtml,.pht,.phar,.inc,"
+    ".js,.html,.htm,.xhtml,.shtml,.htaccess,.user.ini,"
+    ".sh,.bash,.pl,.py,.cgi,elf"
+)
+
 
 class HubConfigError(RuntimeError):
     """The hub is not configured well enough to sync.
@@ -56,6 +70,21 @@ class Settings(BaseSettings):
 
     # --- YARA ---
     yara_rules_dir: Path | None = None
+    #: What to do when a match comes only from an ``extended``-tier rule (a
+    #: third-party rule the hub did not prove benign-corpus clean). ``report``
+    #: keeps it a finding for an operator to judge; ``quarantine`` lets it act
+    #: like a ``core`` rule. The default is deliberately the cautious one: an
+    #: automatic quarantine on a low-confidence rule deletes a customer's file.
+    rules_extended_action: ExtendedRuleAction = "report"
+    #: File types external-pack rules run on. Empty means every type (no
+    #: gating). Defaults to the web subset a cPanel host actually executes, plus
+    #: ``elf``, so a few hundred PHP/WordPress rules are not run over every image
+    #: and archive on the box.
+    rules_file_types: str = DEFAULT_RULE_FILE_TYPES
+    #: Warn in ``pillar intel status`` when more than this fraction of the
+    #: installed rule files fail verification or compilation. A hub publishing
+    #: mostly-broken rules is a health problem the operator should see.
+    rules_max_failed_fraction: float = Field(default=0.25, ge=0.0, le=1.0)
 
     # --- Machine learning (Phase 7) ---
     ml_enabled: bool = True

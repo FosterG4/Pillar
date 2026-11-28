@@ -124,7 +124,7 @@ The three detection layers, in the order the scanner runs them:
 | Layer | Produces | Verdict effect |
 |---|---|---|
 | Hash lookup | `known-bad hash (sha256\|sha1\|md5) in threat intel` | `malicious` on its own |
-| YARA | `YARA rule <name>` | `malicious` on its own (never downgrades a hash hit) |
+| YARA | `YARA rule <name>` (plus source/tier/licence when a hub pack matched) | `malicious` on its own (never downgrades a hash hit) |
 | Heuristics | `heuristic <RULE_ID>: <description>` | needs **≥2 independent `high` signals** for `malicious`; one `high` hit is `suspicious` |
 
 A heuristic hit is a *signal*, not a verdict. One `high` heuristic alone is at
@@ -136,6 +136,115 @@ quarantine. Two independent `high` signals — distinct rule ids — do reach
 finding is capped at `suspicious` even with several signals, because a
 one-line `auto_prepend` hijack is indistinguishable from a legitimate
 migration without operator review.
+
+### Rule origin: where a YARA match came from
+
+The hub publishes third-party YARA rules from several upstream projects, each
+with a trust **tier** in the snapshot's `INDEX.json`:
+
+| Tier | Meaning | Active-mode behaviour |
+|---|---|---|
+| `core` | The hub measured **zero** benign-corpus hits for every file in the source. | May be cleaned and quarantined automatically, exactly as before. |
+| `extended` | A real upstream source, but not proven clean against the benign corpus. | **Reported only** by default. A finding is recorded and the operator is notified; the file is not touched. |
+| `pillar_builtin` | Pillar's own webshell rules. | `core`; always compiled, cannot be removed by a broken pack. |
+| *(unknown)* | A rule whose source `INDEX.json` does not claim — **a legacy flat pack with no `INDEX.json` at all**, or a source the index dropped. | `extended`, i.e. reported only. Unknown provenance is never trusted as `core`. |
+
+Why: an `extended` source is exactly the class of rule that produces false
+positives on a shared-hosting box, and an automatic quarantine deletes a
+customer's file. A **confirmed threat-intel hash is never downgraded** by rule
+tier — exact evidence outranks provenance.
+
+### Upgrading a client that still carries the old flat rule pack
+
+If the server ran the removed standalone feed mode, or has not synced since
+tiering shipped, `<state_dir>/yara-rules/` holds ~2,017 flat `.yar` files and
+**no `INDEX.json`**. `pillar intel status` shows that plainly:
+
+```bash
+pillar intel status | jq '.rule_pack | {installed, rule_files, sources}'
+```
+
+```json
+{
+  "installed": false,
+  "rule_files": 2017,
+  "sources": []
+}
+```
+
+`"installed": false` means **tiered metadata unavailable — every external rule is
+report-only**. YARA still matches and findings are still recorded; the difference
+is that a third-party match no longer auto-quarantines, because there is no
+provenance to justify deleting a customer's file.
+
+**The fix is to sync a snapshot that carries `INDEX.json`** — after that the
+rules are per-source with real tiers and `installed` becomes `true`:
+
+```bash
+pillar intel sync
+pillar intel status | jq '.rule_pack.installed'   # -> true
+```
+
+**One-line rollback** if you deliberately want the old act-on-everything
+behaviour before upgrading (only while you accept that unknown upstream rules can
+quarantine good files):
+
+```bash
+# /etc/pillar/pillar.env
+PILLAR_RULES_EXTENDED_ACTION=quarantine
+```
+
+Then `systemctl restart pillar-api.service pillar-watch.service`. Set it back to
+`report` to restore the safe default.
+
+**See where a finding came from.** Every finding carries `rule_source`,
+`rule_tier` and `rule_license`:
+
+```bash
+pillar intel status | jq '.rule_pack'
+```
+
+```json
+{
+  "installed": true,
+  "generated_at": "2026-11-29T00:00:00Z",
+  "rule_files": 214,
+  "skipped": 0,
+  "sources": [
+    {"id": "pressidium", "ref": "9f3c1a2b7d10", "tier": "extended",
+     "license": "GPL-3.0", "attribution": "Pressidium", "files": 6, "rules": 88},
+    {"id": "signature-base", "ref": "1ac3a0b7f2d1", "tier": "core",
+     "license": "DRL-1.1", "attribution": "Florian Roth / Nextron Systems",
+     "files": 13, "rules": 402}
+  ],
+  "warnings": []
+}
+```
+
+`GET /findings` and the WHM page show the same fields per finding.
+
+**Raising `extended` to act automatically.** Only after reviewing what the
+extended sources match on your own servers:
+
+```bash
+# /etc/pillar/pillar.env
+PILLAR_RULES_EXTENDED_ACTION=quarantine
+```
+
+Then `systemctl restart pillar-api.service pillar-watch.service`. Set it back to
+`report` to roll back — no code change, no reinstall.
+
+**Silencing one false positive without waiting for the hub.** The existing
+heuristics allowlist works on hash or path and suppresses a finding regardless
+of which tier produced it, so a rule that keeps firing on a known-good file can
+be pinned locally:
+
+```bash
+pillar heuristics allowlist --help
+```
+
+A rule that is wrong for *everyone*, rather than for one file, belongs in the
+hub's denylist instead — that fixes it on every client at the next sync.
 
 Heuristic rule ids you will see: `PHP_EVAL_CHAIN`, `PHP_ASSERT_EVAL`,
 `PHP_EVAL_REQUEST`, `PHP_BACKTICK_EXEC`, `PHP_PREG_E`, `PHP_VAR_FUNC`,

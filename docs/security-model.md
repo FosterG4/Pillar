@@ -87,8 +87,60 @@ fetch itself:
 | Boundary | Direction | Control |
 |---|---|---|
 | Hub → agent | outbound HTTPS (poll) | **ed25519 signature over the manifest, verified before a single field is interpreted**; the key set is pinned locally in `PILLAR_HUB_PUBKEYS` |
-| Hub bundle parts | inbound files | size + SHA-256 checked against the signed manifest; YARA archives treated as hostile (caps on uncompressed bytes and rule count; `..`, absolute members and symlinks refused) |
+| Hub bundle parts | inbound files | size + SHA-256 checked against the signed manifest; YARA archives treated as hostile (caps on uncompressed bytes and rule count; `..`, absolute members, drive letters, backslashes and symlinks refused; the resolved target must stay inside the extract root) |
 | Hub snapshot → live state | local | staged in `hub/staging/v<N>/` and swapped by rename; the previous snapshot is kept |
+
+### 2.1 Third-party rules inside a signed snapshot
+
+A hub snapshot can carry YARA rules from upstream projects the hub did not
+write. The signature proves the **hub** published them; it says nothing about
+whether an upstream rule is *correct*, and a broad rule that matches legitimate
+code is a false positive that could delete a customer's file in `active` mode.
+Four controls bound that:
+
+1. **Per-file digest.** `INDEX.json` (inside the signed snapshot) records the
+   sha256 of every rule file. The client recomputes it and **skips any file that
+   does not match**, so a tampered or half-written rule is never compiled.
+2. **Namespace isolation.** Each source compiles under `<source_id>/<basename>`,
+   so a rule can always be attributed to the source that shipped it and two
+   sources cannot overwrite each other's file. Attribution is read from the
+   index in the same directory as the rules — never guessed from a rule name.
+3. **Tier gating.** The hub assigns each source `core` (zero benign-corpus hits,
+   measured by its QA gate, inside the signed bytes) or `extended` (unproven).
+   A match that came only from `extended` is **reported, never auto-quarantined**,
+   unless the operator sets `PILLAR_RULES_EXTENDED_ACTION=quarantine`. An unknown
+   tier fails safe to report.
+4. **Missing provenance is untrusted.** Only the namespace `pillar_builtin`
+   (Pillar's own rules) is treated as `core` without an index entry. A rule whose
+   namespace the active `INDEX.json` does not claim — a Phase-10-era flat pack of
+   ~2,017 YARAify files with no index at all, or a source the index dropped — is
+   `extended` and report-only. Assuming `core` there would make every broad
+   upstream rule eligible for automatic quarantine in `active` mode: the
+   mass-quarantine failure the hub QA gate and denylist exist to prevent.
+5. **Hash evidence outranks provenance.** A confirmed threat-intel hash is exact
+   evidence, so it is never downgraded by an `extended` tier.
+
+The residual risk is accepted and visible: an `extended` rule can still produce a
+false-positive *finding* (which an operator reviews), and a hub whose benign
+corpus was unrepresentative could mis-grade a source as `core`. The hub's
+benign-corpus measurement is inside the signed manifest, so a client is never
+trusting an unauthenticated claim about rule quality.
+
+The **opposite** risk is what control 4 closes: a client on a legacy pack loses
+automatic remediation for third-party YARA matches until it syncs a snapshot
+that carries `INDEX.json`. That is deliberate — a reported finding an operator
+can act on is recoverable; an automatic quarantine driven by an untrusted rule
+is not. `pillar intel status` reports the state (`rule_pack.installed` is
+`false`), and `PILLAR_RULES_EXTENDED_ACTION=quarantine` restores the old
+behaviour for an operator who accepts the risk.
+
+**Extraction is the client's hostile-input boundary.** A pack is a tar from the
+network, so it is parsed as hostile: member-count and uncompressed-size caps,
+regular files only (symlinks and hardlinks refused), and every member path
+reduced to a relative path with absolute names, drive letters, backslashes,
+`..`/`.`/empty components and Windows-reserved names refused. The target is then
+resolved and required to be inside the extract root — comparing **resolved**
+paths, because a string prefix can be defeated by a symlinked state directory.
 
 Three properties matter here:
 

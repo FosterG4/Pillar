@@ -161,10 +161,9 @@ replaces them in every log record, and `.env` is gitignored.
 ## Usage
 
 ```bash
-# Threat intel
-pillar intel sync                              # all enabled feeds
-pillar intel sync --only yaraify_rules         # one feed
-pillar intel status                            # feed state + artifacts
+# Threat intel (the hub is the only source; there are no per-feed commands)
+pillar intel sync                              # pull and install the latest snapshot
+pillar intel status                            # snapshot age, artifacts, rule sources
 
 # Scanning
 pillar scan /home/alice/public_html            # detect-only
@@ -317,10 +316,42 @@ Two client-side behaviours worth knowing:
 - The built-in PHP/webshell rules are **always** merged in. A hub's public rule
   pack is largely Windows-PE malware and must never displace the rules that
   matter most on a hosting server. A malformed rule file is skipped rather than
-  disabling YARA entirely.
+  disabling YARA entirely, and the built-ins are compiled separately so a
+  duplicate rule name in a third-party pack cannot take them down.
+
+### Tiered YARA rules
+
+The hub publishes third-party YARA rules **per source**, each with a trust tier
+in the snapshot's `INDEX.json`. The client installs them into
+`<state_dir>/yara-rules/<source_id>/`, compiles each file under the namespace
+`<source_id>/<filename>`, and verifies every file against the sha256 in the
+index before compiling it.
+
+| Tier | Meaning | Active-mode behaviour |
+|---|---|---|
+| `core` | The hub measured zero benign-corpus hits for the source. | Cleaned and quarantined automatically, as before. |
+| `extended` | A real upstream project, but not proven clean. | **Reported only** by default; set `PILLAR_RULES_EXTENDED_ACTION=quarantine` to let it act. |
+| `pillar_builtin` | Pillar's own webshell rules — the only rules trusted without an index entry. | `core`. |
+| *(unknown)* | A rule whose source `INDEX.json` does not claim, including a **legacy flat pack with no `INDEX.json` at all**. | `extended`, i.e. reported only. |
+
+Every finding carries `rule_source`, `rule_tier` and `rule_license`, visible in
+`GET /findings`, `pillar intel status` and the WHM page. A confirmed
+threat-intel hash always outranks rule provenance — exact evidence is never
+downgraded by the tier of a rule that also matched. External-pack rules run only
+on the file types they are written for (`PILLAR_RULES_FILE_TYPES`); the built-in
+rules run on everything.
 
 A hub outage, a rejected snapshot or an expired manifest never stops scanning:
-the last good snapshot keeps working and health reports "stale".
+the last good snapshot keeps working and health reports "stale". A client that
+has never synced — an empty rules directory and no `INDEX.json` — simply runs the
+three built-in rules.
+
+A client upgraded from the old standalone feed mode still carries thousands of
+flat rule files with no index. Those rules keep matching and keep producing
+findings, but every one of them is `extended`, so nothing is auto-quarantined on
+their word. `pillar intel status` reports `rule_pack.installed: false` and says
+so explicitly; `pillar intel sync` against a snapshot that carries `INDEX.json`
+restores per-source tiers.
 
 ## Testing
 

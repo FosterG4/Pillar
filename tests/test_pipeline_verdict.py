@@ -240,7 +240,12 @@ class TestScannerVerdicts:
         assert result.heuristic_hits == []
 
     def test_scanresult_fields_are_stable(self, tmp_path: Path) -> None:
-        """The API and DB consume these names: they must not change."""
+        """The API and DB consume these names: they must not change.
+
+        The rule-origin fields were added for tiered rules. They are additive:
+        the original field names keep their meaning, so an existing consumer
+        (the API model, the findings table, the cPanel plugins) is unaffected.
+        """
         target = tmp_path / "x.php"
         target.write_text("<?php echo 1; ?>")
         result = _scanner(tmp_path).scan_file(target)
@@ -255,6 +260,11 @@ class TestScannerVerdicts:
             "yara_rules",
             "heuristic_hits",
             "duration_ms",
+            # Added with tiered rules; see docs/how-it-works.md.
+            "rule_source",
+            "rule_tier",
+            "rule_license",
+            "rule_attribution",
         }
         assert isinstance(result.path, str)
         assert isinstance(result.verdict, Verdict)
@@ -263,6 +273,10 @@ class TestScannerVerdicts:
         assert isinstance(result.yara_rules, list)
         assert isinstance(result.heuristic_hits, list)
         assert isinstance(result.duration_ms, int)
+        # A file with no rule-pack match carries the built-in defaults.
+        assert result.rule_source is None
+        assert result.rule_tier == "core"
+        assert result.rule_license is None
 
     def test_extension_set_keeps_its_documented_members(self) -> None:
         """P1-1 extensions are pipeline-owned; .htaccess/.user.ini match by name."""

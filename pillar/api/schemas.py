@@ -62,6 +62,33 @@ class IntelFeedFileModel(BaseModel):
     fetched_at: int = Field(description="Unix timestamp of the download.")
 
 
+class RuleSourceModel(BaseModel):
+    """One upstream source in the installed YARA rule pack."""
+
+    id: str = Field(description="Source id, also the namespace prefix.", examples=["signature-base"])
+    ref: str = Field(default="", description="Short commit sha the rules were pinned to.", examples=["1ac3a0b7f2d1"])
+    tier: str = Field(description="Trust tier: ``core`` or ``extended``.", examples=["core"])
+    license: str = Field(default="", description="SPDX licence of the source.", examples=["DRL-1.1"])
+    attribution: str = Field(default="", description="Attribution text for the source.")
+    files: int = Field(default=0, description="Rule files installed from this source.")
+    rules: int = Field(default=0, description="YARA rules declared by this source.")
+
+
+class RulePackModel(BaseModel):
+    """The installed YARA rule pack, as described by its ``INDEX.json``."""
+
+    installed: bool = Field(
+        default=False,
+        description="Whether an INDEX.json was found next to the installed rules.",
+    )
+    generated_at: str = Field(default="", description="When the hub generated the index.")
+    rule_files: int = Field(default=0, description="Rule files the engine compiled.")
+    skipped: int = Field(default=0, description="Rule files skipped (verify/compile failure).")
+    sources: list[RuleSourceModel] = Field(
+        default_factory=list, description="Per-source summary, sorted by id."
+    )
+
+
 class IntelResponse(BaseModel):
     """Threat-intel cache state."""
 
@@ -71,6 +98,10 @@ class IntelResponse(BaseModel):
     )
     sync_state: list[IntelSyncStateModel] = Field(description="Per-feed sync state.")
     feed_files: list[IntelFeedFileModel] = Field(description="Downloaded feed artifacts.")
+    rule_pack: RulePackModel = Field(
+        default_factory=RulePackModel,
+        description="Summary of the installed tiered YARA rule pack.",
+    )
 
 
 class MlThresholdsModel(BaseModel):
@@ -150,6 +181,23 @@ class ScanResultModel(BaseModel):
     heuristic_hits: list[str] = Field(default_factory=list, description="Matched heuristic rule ids.")
     duration_ms: int = Field(default=0, description="Scan duration in milliseconds.")
     sha256: str | None = Field(default=None, description="SHA-256 of the file (non-clean results only).")
+    #: Origin of the matching YARA rule(s), so a caller can judge how much to
+    #: trust the finding. ``None`` means a Pillar built-in rule.
+    rule_source: str | None = Field(
+        default=None,
+        description="Upstream source id of the matching YARA rule (null for a Pillar built-in).",
+        examples=["signature-base"],
+    )
+    rule_tier: str | None = Field(
+        default=None,
+        description="Trust tier of the matching rule: ``core`` or ``extended``.",
+        examples=["core"],
+    )
+    rule_license: str | None = Field(
+        default=None,
+        description="SPDX licence of the rule source, when the hub declared one.",
+        examples=["DRL-1.1"],
+    )
     quarantined: str | None = Field(
         default=None,
         description="Quarantine record id when the file was moved to the vault.",
@@ -181,6 +229,18 @@ class FindingModel(BaseModel):
     reasons: list[str] = Field(description="Reasons recorded with the finding.")
     sha256: str | None = Field(default=None, description="SHA-256 of the file, when known.")
     scan_type: str = Field(description="How the scan was triggered.", examples=["ondemand"])
+    #: Rule origin, so an operator can see whether a finding came from a
+    #: hub-proven rule or a third-party one. ``None`` for pre-upgrade rows and
+    #: for Pillar's own rules.
+    rule_source: str | None = Field(
+        default=None, description="Upstream source id of the matching rule."
+    )
+    rule_tier: str | None = Field(
+        default=None, description="Trust tier of the matching rule (``core``/``extended``)."
+    )
+    rule_license: str | None = Field(
+        default=None, description="SPDX licence of the rule source."
+    )
 
 
 class FindingsResponse(BaseModel):
