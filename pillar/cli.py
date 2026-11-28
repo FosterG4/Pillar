@@ -14,6 +14,7 @@ from pillar.findings_db import FindingsDB
 from pillar.intel.cache import IntelCache
 from pillar.intel.scheduler import IntelScheduler
 from pillar.logging_setup import get_logger, setup_logging
+from pillar.remediation.cleaner import InjectionCleaner
 from pillar.remediation.policy import PolicyEngine, RemediationExecutor
 from pillar.remediation.process import ProcessRemediator
 from pillar.remediation.quarantine import QuarantineVault
@@ -45,6 +46,33 @@ def _ctx():
     db = FindingsDB(settings.resolved_db_path)
     vault = QuarantineVault(settings.resolved_quarantine_dir, db)
     return settings, cache, db, vault
+
+
+def _build_executor(
+    settings: Settings,
+    vault: QuarantineVault,
+    scanner: Scanner,
+    *,
+    dry_run: bool,
+) -> RemediationExecutor:
+    """Wire every remediation collaborator and return an executor.
+
+    Leaving ``cleaner``/``wordpress``/``process`` unset is not a harmless
+    omission: the policy engine then answers "skipped: no ... configured" for
+    ``CLEAN``, ``PATCH_WORDPRESS`` and ``KILL_PROCESS`` in *active* mode too, so
+    a malicious file is quarantined instead of cleaned while the report still
+    looks successful. The scanner is passed as well so a clean is verified by
+    the full hash/YARA/heuristic stack rather than by the injection detector
+    alone.
+    """
+    return RemediationExecutor(
+        vault=vault,
+        cleaner=InjectionCleaner(backup_dir=settings.resolved_backup_dir),
+        wordpress=WordPressRemediator(dry_run=dry_run),
+        process=ProcessRemediator(dry_run=dry_run),
+        scanner=scanner,
+        dry_run=dry_run,
+    )
 
 
 @app.command()
@@ -168,7 +196,9 @@ def watch(
         heuristics_enabled=settings.heuristics_enabled,
     )
     engine = PolicyEngine(mode=effective_mode)
-    executor = RemediationExecutor(vault=vault, dry_run=effective_mode == "detect-only")
+    executor = _build_executor(
+        settings, vault, scanner, dry_run=effective_mode == "detect-only"
+    )
 
     def handle(target: Path) -> None:
         try:
@@ -255,16 +285,18 @@ def scan(
     """Scan a file or directory tree and apply the configured policy."""
     settings, cache, db, vault = _ctx()
     engine = PolicyEngine(mode=mode or settings.mode)
-    # --quarantine forces the vault action on, overriding detect-only's dry run.
-    executor = RemediationExecutor(
-        vault=vault,
-        dry_run=(mode or settings.mode) == "detect-only" and not quarantine,
-    )
     scanner = Scanner(
         cache,
         YaraEngine(settings.resolved_yara_rules_dir),
         max_file_size_mb=settings.max_file_size_mb,
         heuristics_enabled=settings.heuristics_enabled,
+    )
+    # --quarantine forces the vault action on, overriding detect-only's dry run.
+    executor = _build_executor(
+        settings,
+        vault,
+        scanner,
+        dry_run=(mode or settings.mode) == "detect-only" and not quarantine,
     )
     if path.is_file():
         results = [scanner.scan_file(path)]

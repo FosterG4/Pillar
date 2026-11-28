@@ -123,14 +123,26 @@ The three detection layers, in the order the scanner runs them:
 
 | Layer | Produces | Verdict effect |
 |---|---|---|
-| Hash lookup | `known-bad hash (sha256\|sha1\|md5) in threat intel` | `malicious` |
-| YARA | `YARA rule <name>` | `suspicious` (never escalates a `malicious`) |
-| Heuristics | `heuristic <RULE_ID>: <description>` | `high` severity → `malicious`; otherwise `suspicious` if still clean |
+| Hash lookup | `known-bad hash (sha256\|sha1\|md5) in threat intel` | `malicious` on its own |
+| YARA | `YARA rule <name>` | `malicious` on its own (never downgrades a hash hit) |
+| Heuristics | `heuristic <RULE_ID>: <description>` | needs **≥2 independent `high` signals** for `malicious`; one `high` hit is `suspicious` |
+
+A heuristic hit is a *signal*, not a verdict. One `high` heuristic alone is at
+most `suspicious`, so a single pattern that also occurs in legitimate code (an
+analytics iframe, a domain-migration rewrite) cannot by itself trigger
+quarantine. Two independent `high` signals — distinct rule ids — do reach
+`malicious`, and so does any hash or YARA match. Hits whose `kind` is
+`config_rewrite` or `behavior` never escalate on their own, and a `.htaccess`
+finding is capped at `suspicious` even with several signals, because a
+one-line `auto_prepend` hijack is indistinguishable from a legitimate
+migration without operator review.
 
 Heuristic rule ids you will see: `PHP_EVAL_CHAIN`, `PHP_ASSERT_EVAL`,
-`PHP_PREG_E`, `PHP_VAR_FUNC`, `PHP_LONG_HEX`, `PHP_REMOTE_INCL`,
-`PHP_SHELL_EXEC`, `PHP_GZWRITE_SELF`, `JS_HIDDEN_IFRAME`, `JS_EVAL_UNPACK`,
-`JS_META_REFRESH`, `HTACCESS_REWRITE_EXT`, `HTACCESS_PREPEND`,
+`PHP_EVAL_REQUEST`, `PHP_BACKTICK_EXEC`, `PHP_PREG_E`, `PHP_VAR_FUNC`,
+`PHP_CONCAT_FUNC`, `PHP_LONG_HEX`, `PHP_REMOTE_INCL`,
+`PHP_SHELL_EXEC`, `PHP_GZWRITE_SELF`, `INI_AUTO_PREPEND`, `JS_HIDDEN_IFRAME`,
+`JS_EVAL_UNPACK`, `JS_META_REFRESH`, `HTACCESS_REWRITE_EXT`,
+`HTACCESS_REWRITE_MIGRATION`, `HTACCESS_PREPEND`,
 `CRON_WEBDIR_EXEC`.
 
 ### API

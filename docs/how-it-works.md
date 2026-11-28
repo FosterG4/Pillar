@@ -277,12 +277,13 @@ file event (inotify) or scheduled walk
             ▼
 ┌───────────────────────┐
 │ 5. YARA               │  built-in PHP/webshell rules + the YARAify pack.
-│                       │  A high-severity match → MALICIOUS.
+│                       │  A YARA match → MALICIOUS.
 └───────────┬───────────┘
             ▼
 ┌───────────────────────┐
 │ 6. HEURISTICS         │  behaviour patterns, no signatures needed.
-│                       │  Score → SUSPICIOUS or MALICIOUS.
+│                       │  One high hit → SUSPICIOUS (a signal, not a
+│                       │  verdict); ≥2 independent high hits → MALICIOUS.
 └───────────┬───────────┘
             ▼
         verdict: clean | suspicious | malicious

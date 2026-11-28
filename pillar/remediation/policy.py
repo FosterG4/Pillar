@@ -8,16 +8,38 @@ The policy layer sits between the scanner and the remediation workers:
 * :class:`RemediationExecutor` carries out a decision's actions.  It is
   deliberately loosely coupled: collaborators are plain objects exposing the
   right methods, wired by the parent (CLI/daemon).  This module never imports
-  the cleaner, WordPress or process modules itself.
+  the WordPress or process modules itself; it imports only the injection
+  cleaner it needs for in-place cleaning.
+
+Action order for a malicious finding in active mode is the contract, because
+the actions mutate the same file::
+
+    LOG -> CLEAN -> QUARANTINE (fallback) -> PATCH_WORDPRESS -> KILL_PROCESS
+
+``QUARANTINE`` runs *after* ``CLEAN`` on purpose.  Quarantining first moved the
+file out of the web root, so the cleaner then read a path that no longer
+existed, excised zero spans and still reported ``success=True`` -- the file was
+silently deleted and the log claimed it had been cleaned.  The same trap
+applies *inside* an action: cleaning happens in place, then the file is
+re-scanned, and the quarantine fallback fires only when the file still exists
+and is still malicious (or could not be cleaned at all).
 
 Collaborator protocols (duck-typed):
 
 * ``vault`` -- :class:`pillar.remediation.quarantine.QuarantineVault`:
   ``quarantine(path, sha256, verdict, reasons, owner=None) -> QuarantineRecord``
-* ``cleaner`` -- ``clean_file(path) -> object``
+* ``cleaner`` -- :class:`pillar.remediation.cleaner.InjectionCleaner`:
+  ``clean_file(path, injections) -> CleanResult``
+* ``scanner`` -- :class:`pillar.scanner.pipeline.Scanner`:
+  ``scan_file(path) -> ScanResult`` (used for the post-clean verification; when
+  omitted the executor verifies with :func:`detect_injections` instead)
 * ``wordpress`` -- ``update_core_plugins_themes(path) -> object`` (path is the
   finding path; the patcher derives the WordPress install root from it)
 * ``process`` -- ``kill_process(pid: int) -> object``
+
+An action result is ``{"success": bool, "detail": str}`` plus, for actions that
+change the file, ``"verified"`` (post-clean re-scan clean) and
+``"quarantined"`` where applicable.
 """
 
 from __future__ import annotations
@@ -69,7 +91,12 @@ class PolicyEngine:
         return self._mode, False
 
     def decide(self, scan_result: ScanResult, owner: str | None = None) -> PolicyDecision:
-        """Map a scan result to a policy decision for the given account owner."""
+        """Map a scan result to a policy decision for the given account owner.
+
+        The returned action order is execution order.  ``CLEAN`` precedes
+        ``QUARANTINE`` because quarantine is the fallback for a file that could
+        not be cleaned, not the first step.
+        """
         mode, overridden = self._mode_for(owner)
         scope = f"per-user[{owner}]" if overridden else "server"
         verdict = scan_result.verdict
@@ -82,8 +109,17 @@ class PolicyEngine:
             return PolicyDecision(verdict=verdict.value, actions=[Action.LOG], notify=notify, reason=reason)
 
         if verdict is Verdict.MALICIOUS:
-            actions = [Action.QUARANTINE, Action.CLEAN, Action.PATCH_WORDPRESS, Action.KILL_PROCESS]
-            reason = f"active mode ({scope}): malicious verdict triggers full remediation"
+            actions = [
+                Action.LOG,
+                Action.CLEAN,
+                Action.QUARANTINE,
+                Action.PATCH_WORDPRESS,
+                Action.KILL_PROCESS,
+            ]
+            reason = (
+                f"active mode ({scope}): malicious verdict -> clean in place, "
+                "re-scan, quarantine only if it is still malicious or not cleanable"
+            )
             return PolicyDecision(verdict=verdict.value, actions=actions, notify=True, reason=reason)
         if verdict is Verdict.SUSPICIOUS:
             reason = f"active mode ({scope}): suspicious verdict is logged and reported"
@@ -106,7 +142,22 @@ class RemediationExecutor:
     failed action.  With ``dry_run=True`` no mutating call is made; each result
     reports what *would* happen instead.  Persisting LOG findings to the
     findings DB is the caller's responsibility.
+
+    Actions in a decision are executed **in the order the decision lists them**,
+    but the executor also enforces the file-mutating order it depends on:
+    ``CLEAN`` always runs before ``QUARANTINE`` no matter how a caller ordered
+    them, and ``QUARANTINE`` becomes a no-op when the preceding ``CLEAN``
+    removed the problem (file verified clean / already gone).
     """
+
+    #: Order enforcement: CLEAN must precede QUARANTINE (and LOG precedes both).
+    _ORDER: tuple[Action, ...] = (
+        Action.LOG,
+        Action.CLEAN,
+        Action.QUARANTINE,
+        Action.PATCH_WORDPRESS,
+        Action.KILL_PROCESS,
+    )
 
     def __init__(
         self,
@@ -115,41 +166,189 @@ class RemediationExecutor:
         wordpress: Any | None = None,
         process: Any | None = None,
         dry_run: bool = True,
+        scanner: Any | None = None,
     ) -> None:
         self._vault = vault
         self._cleaner = cleaner
         self._wordpress = wordpress
         self._process = process
         self._dry_run = dry_run
+        self._scanner = scanner
 
     def execute(self, decision: PolicyDecision, finding: dict) -> dict[str, Any]:
         """Dispatch the decision's actions; never raises."""
         results: dict[str, Any] = {}
-        for action in decision.actions:
+        for action in self._execution_order(decision.actions):
             try:
-                results[action.value] = self._dispatch(action, decision, finding)
+                results[action.value] = self._dispatch(action, decision, finding, results)
             except Exception as exc:  # executor must never raise
                 log.warning("remediation action %s failed on %s: %s", action.value, finding.get("path"), exc)
                 results[action.value] = {"success": False, "detail": f"error: {exc}"}
         return results
 
-    def _dispatch(self, action: Action, decision: PolicyDecision, finding: dict) -> dict[str, Any]:
+    @classmethod
+    def _execution_order(cls, actions: list[Action]) -> list[Action]:
+        """Return *actions* in execution order, dropping duplicates.
+
+        The policy emits the canonical order already; this keeps a hand-built
+        :class:`PolicyDecision` (a test, the API, a future caller) from
+        reintroducing the quarantine-before-clean regression.
+        """
+        unique = list(dict.fromkeys(actions))
+        return [action for action in cls._ORDER if action in unique] + [
+            action for action in unique if action not in cls._ORDER
+        ]
+
+    def _dispatch(
+        self,
+        action: Action,
+        decision: PolicyDecision,
+        finding: dict,
+        results: dict[str, Any],
+    ) -> dict[str, Any]:
         if action is Action.LOG:
             return {"success": True, "detail": "log-only: finding persistence is the caller's responsibility"}
-        if action is Action.QUARANTINE:
-            return self._quarantine(decision, finding)
         if action is Action.CLEAN:
             return self._clean(finding)
+        if action is Action.QUARANTINE:
+            return self._quarantine(decision, finding, results)
         if action is Action.PATCH_WORDPRESS:
             return self._patch_wordpress(finding)
         if action is Action.KILL_PROCESS:
             return self._kill_process(finding)
         return {"success": False, "detail": f"unknown action: {action}"}
 
-    def _quarantine(self, decision: PolicyDecision, finding: dict) -> dict[str, Any]:
+    # --- file-mutating actions ---
+
+    def _clean(self, finding: dict) -> dict[str, Any]:
+        """Excise injections in place, then verify by re-scanning the file."""
         path = Path(str(finding["path"]))
+        if self._cleaner is None:
+            log.info("clean skipped for %s: no cleaner configured", path)
+            return {"success": False, "detail": "skipped: no cleaner configured"}
         if self._dry_run:
-            return {"success": True, "detail": f"dry-run: would quarantine {path}"}
+            return {"success": True, "detail": f"dry-run: would clean {path}"}
+        if not path.is_file():
+            # Quarantine already moved it (or it vanished): cleaning a path that
+            # does not exist used to "succeed" with 0 spans removed.
+            return {
+                "success": False,
+                "detail": f"skipped: {path} does not exist (nothing to clean in place)",
+                "verified": False,
+            }
+
+        from pillar.remediation.cleaner import detect_injections
+
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            return {"success": False, "detail": f"cannot read {path}: {exc}", "verified": False}
+        injections = detect_injections(raw.decode("utf-8", errors="surrogateescape"))
+        if not injections:
+            return {
+                "success": False,
+                "detail": f"not cleanable: no injectable spans found in {path}",
+                "verified": False,
+            }
+
+        result = self._cleaner.clean_file(path, injections)
+        removed = getattr(result, "removed_bytes", 0) or 0
+        if not getattr(result, "success", False):
+            error = getattr(result, "error", None) or "cleaner reported failure"
+            log.warning("clean failed for %s: %s", path, error)
+            return {
+                "success": False,
+                "detail": f"clean failed for {path}: {error}",
+                "removed": removed,
+                "verified": False,
+            }
+        if not path.is_file():
+            return {
+                "success": False,
+                "detail": f"clean failed: {path} disappeared while cleaning",
+                "removed": removed,
+                "verified": False,
+            }
+        if removed <= 0:
+            # A successful cleaner call that removed nothing is a no-op, not a
+            # remediation.  Never report it as success.
+            return {
+                "success": False,
+                "detail": f"clean was a no-op for {path} (0 byte(s) removed)",
+                "removed": 0,
+                "verified": False,
+            }
+
+        malicious, reasons = self._verify(path)
+        if malicious:
+            log.warning("clean insufficient for %s: still malicious after %d byte(s) removed", path, removed)
+            return {
+                "success": False,
+                "detail": (
+                    f"cleaned {path} ({removed} byte(s) removed) but it is still "
+                    f"malicious: {'; '.join(reasons) or 'unchanged verdict'}"
+                ),
+                "removed": removed,
+                "verified": False,
+                "reasons": reasons,
+            }
+        return {
+            "success": True,
+            "detail": f"cleaned {path} ({removed} byte(s) removed); verified clean by re-scan",
+            "removed": removed,
+            "verified": True,
+        }
+
+    def _verify(self, path: Path) -> tuple[bool, list[str]]:
+        """Re-scan *path*; return ``(still_malicious, reasons)``."""
+        if self._scanner is not None:
+            try:
+                verdict = self._scanner.scan_file(path).verdict
+            except Exception as exc:  # a verification failure is not a clean file
+                log.warning("re-scan failed for %s: %s", path, exc)
+                return True, [f"re-scan failed: {exc}"]
+            malicious = verdict is Verdict.MALICIOUS
+            return malicious, [] if not malicious else [f"verdict {verdict.value}"]
+        # No scanner wired: verify with the same detection the cleaner used.
+        from pillar.remediation.cleaner import detect_injections
+
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            return True, [f"cannot re-read {path}: {exc}"]
+        remaining = detect_injections(raw.decode("utf-8", errors="surrogateescape"))
+        if remaining:
+            return True, [f"injections remain: {', '.join(sorted({i.rule_id for i in remaining}))}"]
+        return False, []
+
+    def _quarantine(
+        self,
+        decision: PolicyDecision,
+        finding: dict,
+        results: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Quarantine the file -- the fallback for anything not cleaned in place."""
+        path = Path(str(finding["path"]))
+        clean_result = results.get(Action.CLEAN.value)
+        if isinstance(clean_result, dict) and clean_result.get("verified"):
+            return {
+                "success": True,
+                "detail": f"skipped: {path} was cleaned and verified in place (no quarantine needed)",
+                "quarantined": False,
+            }
+        if self._dry_run:
+            return {
+                "success": True,
+                "detail": f"dry-run: would quarantine {path}",
+                "quarantined": False,
+            }
+        if not path.exists():
+            reason = "clean reported success" if clean_result is None else "it no longer exists"
+            return {
+                "success": False,
+                "detail": f"cannot quarantine {path}: {reason}",
+                "quarantined": False,
+            }
         record = self._vault.quarantine(
             path,
             finding.get("sha256") or "",
@@ -159,34 +358,13 @@ class RemediationExecutor:
         )
         dest = getattr(record, "quarantine_path", "?")
         log.info("quarantined %s -> %s", path, dest)
-        return {"success": True, "detail": f"quarantined {path} -> {dest}"}
+        return {
+            "success": True,
+            "detail": f"quarantined {path} -> {dest}",
+            "quarantined": True,
+        }
 
-    def _clean(self, finding: dict) -> dict[str, Any]:
-        path = finding["path"]
-        if self._cleaner is None:
-            log.info("clean skipped for %s: no cleaner configured", path)
-            return {"success": False, "detail": "skipped: no cleaner configured"}
-        if self._dry_run:
-            return {"success": True, "detail": f"dry-run: would clean {path}"}
-        # clean_file() needs the injection spans, not just the path: it excises
-        # specific byte ranges and leaves the rest of the file intact.
-        from pillar.remediation.cleaner import detect_injections
-
-        try:
-            raw = Path(path).read_bytes()
-        except OSError as exc:
-            # Let the cleaner report the problem: it owns the file handling and
-            # its error is more specific than ours.
-            log.debug("cannot read %s before cleaning: %s", path, exc)
-            injections: list[Any] = []
-        else:
-            injections = detect_injections(raw.decode("utf-8", errors="surrogateescape"))
-            if not injections:
-                return {"success": False, "detail": f"no injectable spans found in {path}"}
-
-        result = self._cleaner.clean_file(Path(path), injections)
-        removed = getattr(result, "removed", len(injections))
-        return {"success": True, "detail": f"cleaned {path} ({removed} span(s) removed)"}
+    # --- non-file actions ---
 
     def _patch_wordpress(self, finding: dict) -> dict[str, Any]:
         path = finding["path"]

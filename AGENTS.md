@@ -30,9 +30,16 @@ A self-hosted antimalware + WAF platform for cPanel hosting servers.
 | 6 | Packaging, docs, integration tests | ✅ done |
 | 7 | ML detection (dual model) | ✅ done |
 
-**Gate: 494 tests (390 unit + 104 integration), ruff clean, mypy clean (40 files).**
+**Gate: 958 tests (853 unit + 105 integration), ruff clean, mypy clean (40 files).**
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
 23 WHM, 54 user-plugin, 111 deploy.
+
+**Active mode is safe to enable as of phase 8.** Before it, quarantine ran
+before cleaning, so a repairable file was deleted from the web root while the
+log reported a successful clean (P0-2), the CLI never wired the cleaner so
+`CLEAN` silently skipped (P0-3), and a single heuristic hit was enough to reach
+`MALICIOUS` (P0-4). See the review in `PILLAR-REVIEW-AGENTS.md` and the
+`docs/admin-guide.md` verdict table for the current aggregation rule.
 
 ### Known gaps
 

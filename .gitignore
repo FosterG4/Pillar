@@ -31,3 +31,7 @@ htmlcov/
 /var/lib/pillar/
 intel-data/
 quarantine/
+
+# Integration test run output (machine-specific, contains stale pass/fail)
+.run.log
+

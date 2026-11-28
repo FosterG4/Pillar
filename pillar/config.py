@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     state_dir: Path = Path.home() / ".pillar"
     quarantine_dir: Path | None = None
     db_path: Path | None = None
+    #: Where the injection cleaner keeps a pre-clean copy of every file it
+    #: edits. Empty means ``<state_dir>/backups``.
+    backup_dir: Path | None = None
 
     # --- Real-time watcher ---
     #: ``os.pathsep``-separated roots for ``pillar watch``. Empty means the
@@ -95,6 +98,11 @@ class Settings(BaseSettings):
         return self.db_path or (self.state_dir / "pillar.db")
 
     @property
+    def resolved_backup_dir(self) -> Path:
+        """Where the cleaner keeps the pre-clean copy of an edited file."""
+        return self.backup_dir or (self.state_dir / "backups")
+
+    @property
     def resolved_watch_paths(self) -> list[Path]:
         raw = self.watch_paths.strip()
         if not raw:
@@ -120,6 +128,7 @@ class Settings(BaseSettings):
     def ensure_dirs(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.resolved_quarantine_dir.mkdir(parents=True, exist_ok=True)
+        self.resolved_backup_dir.mkdir(parents=True, exist_ok=True)
 
 
 def load_settings() -> Settings:

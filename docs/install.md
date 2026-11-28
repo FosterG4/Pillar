@@ -135,6 +135,7 @@ is `None`, the resolved path is shown.
 |---|---|---|---|
 | `PILLAR_STATE_DIR` | path | `~/.pillar` | Root of all runtime state. On a server set this to `/var/lib/pillar`. |
 | `PILLAR_QUARANTINE_DIR` | path | *(unset → `<state_dir>/quarantine`)* | Quarantine vault. |
+| `PILLAR_BACKUP_DIR` | path | *(unset → `<state_dir>/backups`)* | Pre-clean copies the injection cleaner writes before editing a file. |
 | `PILLAR_DB_PATH` | path | *(unset → `<state_dir>/pillar.db`)* | SQLite file holding indicators, findings, quarantine records and WAF events. |
 | `PILLAR_YARA_RULES_DIR` | path | *(unset → `<state_dir>/yara-rules`)* | Where the YARAify sync writes `.yar` files and where the scanner compiles from. |
 
@@ -244,6 +245,7 @@ PILLAR_OTX_API_KEY=<from https://otx.alienvault.com/>
 
 PILLAR_STATE_DIR=/var/lib/pillar
 PILLAR_QUARANTINE_DIR=/var/lib/pillar/quarantine
+PILLAR_BACKUP_DIR=/var/lib/pillar/backups
 PILLAR_DB_PATH=/var/lib/pillar/pillar.db
 
 PILLAR_MB_RECENT_INTERVAL_MINUTES=15

@@ -10,11 +10,19 @@ File                    Expected verdict
 ``alice/public_html/index.php``        clean
 ``alice/public_html/wp-config.php``    clean (credentials are not malware)
 ``alice/public_html/assets/app.js``    clean
-``bob/public_html/shell.php``          malicious (YARA + heuristic)
+``bob/public_html/shell.php``          malicious (YARA rule + heuristic agree)
 ``bob/public_html/index.php``          clean (one bad file does not taint a site)
 ``carol/public_html/eicar.txt``        clean until the intel sync, then malicious
-``dave/public_html/.htaccess``         malicious (auto_prepend_file hijack)
+``dave/public_html/.htaccess``         suspicious (single heuristic signal)
 ======================  ====================================================
+
+Why ``.htaccess`` is *suspicious*, not malicious: a heuristic hit alone is a
+signal, not a verdict. Policy requires at least two independent high-severity
+signals (or a hash/YARA match) for MALICIOUS, and a ``.htaccess`` finding is
+capped at SUSPICIOUS even then. That is deliberate — a single ``auto_prepend``
+line is how a hijack looks, but it is also how a legitimate migration or
+security header looks, and MALICIOUS means auto-quarantine in active mode.
+``shell.php`` stays malicious because YARA *and* a heuristic both fire.
 """
 
 from __future__ import annotations
@@ -35,7 +43,10 @@ BOB_INDEX = "/home/bob/public_html/index.php"
 DAVE_HTACCESS = "/home/dave/public_html/.htaccess"
 
 CLEAN_FILES = (ALICE_INDEX, ALICE_WPCONFIG, ALICE_JS, BOB_INDEX)
-MALICIOUS_FILES = (BOB_SHELL, DAVE_HTACCESS)
+MALICIOUS_FILES = (BOB_SHELL,)
+#: Rendered non-clean but NOT malicious, so the policy never quarantines it.
+SUSPICIOUS_FILES = (DAVE_HTACCESS,)
+REPORTED_FILES = MALICIOUS_FILES + SUSPICIOUS_FILES
 
 
 @pytest.fixture()
@@ -55,14 +66,17 @@ class TestCliScan:
 
         verdicts, counts = parse_cli_scan(output)
 
-        # The CLI only prints non-clean results, so the malicious files must be
-        # listed and the clean ones must not be.
+        # The CLI only prints non-clean results, so both the malicious file and
+        # the suspicious one must be listed, and the clean ones must not be.
         for path in MALICIOUS_FILES:
             assert verdicts.get(path) == "malicious", f"{path} not reported malicious:\n{output}"
+        for path in SUSPICIOUS_FILES:
+            assert verdicts.get(path) == "suspicious", f"{path} not suspicious:\n{output}"
         for path in CLEAN_FILES:
             assert path not in verdicts, f"{path} was reported as {verdicts[path]}:\n{output}"
 
         assert counts["malicious"] == len(MALICIOUS_FILES), output
+        assert counts["suspicious"] == len(SUSPICIOUS_FILES), output
         assert counts["clean"] >= len(CLEAN_FILES), output
         assert counts["clean"] + counts["suspicious"] + counts["malicious"] >= 8, output
 
@@ -82,12 +96,16 @@ class TestCliScan:
         findings = stack.findings(limit=1000)
         by_path = {row["path"]: row for row in findings}
 
-        for path in MALICIOUS_FILES:
+        for path in REPORTED_FILES:
             assert path in by_path, f"{path} was not persisted; got {sorted(by_path)}"
-            assert by_path[path]["verdict"] == "malicious"
             assert by_path[path]["reasons"], "a persisted finding must carry reasons"
             assert by_path[path]["sha256"], "a persisted finding must carry the file hash"
             assert len(by_path[path]["sha256"]) == 64
+
+        for path in MALICIOUS_FILES:
+            assert by_path[path]["verdict"] == "malicious"
+        for path in SUSPICIOUS_FILES:
+            assert by_path[path]["verdict"] == "suspicious"
 
         for path in CLEAN_FILES:
             assert path not in by_path, f"clean file {path} was persisted as a finding"
@@ -108,6 +126,8 @@ class TestApiScan:
 
         for path in MALICIOUS_FILES:
             assert verdicts.get(path) == "malicious", f"{path}: {verdicts.get(path)}"
+        for path in SUSPICIOUS_FILES:
+            assert verdicts.get(path) == "suspicious", f"{path}: {verdicts.get(path)}"
         for path in CLEAN_FILES:
             assert verdicts.get(path) == "clean", f"{path}: {verdicts.get(path)}"
 

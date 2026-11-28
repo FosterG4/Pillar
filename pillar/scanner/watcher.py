@@ -7,13 +7,18 @@ are coalesced per file: the callback fires once, ``debounce_seconds`` after
 the last event seen for that file.
 
 Path rules mirror the scan pipeline (:mod:`pillar.scanner.pipeline`): the same
-``SKIP_DIRS`` are pruned and the default pattern set is the pipeline's
-``WEB_EXTENSIONS`` (which already contains ``.htaccess``).
+``SKIP_DIRS`` are pruned, the default pattern set is the pipeline's
+``WEB_EXTENSIONS`` plus its ``CONFIG_FILENAMES`` (``.htaccess``, ``.user.ini``),
+and symbolic links are never followed -- the observer is scheduled with
+``follow_symlink=False`` and an event for a symlink is dropped before it can
+reach the scanner, because on shared hosting a link can point into another
+account's home directory.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable
@@ -31,21 +36,25 @@ from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 
 from pillar.logging_setup import get_logger
-from pillar.scanner.pipeline import SKIP_DIRS, WEB_EXTENSIONS
+from pillar.scanner.pipeline import CONFIG_FILENAMES, SKIP_DIRS, WEB_EXTENSIONS
 
 log = get_logger(__name__)
 
 EventCallback = Callable[[Path], None]
 
-#: Default watched patterns: the pipeline's web extensions (which already
-#: include ``.htaccess``) plus an explicit ``.htaccess`` entry for clarity.
-DEFAULT_PATTERNS: list[str] = sorted(WEB_EXTENSIONS | {".htaccess"})
+#: Default watched patterns: the pipeline's web extensions plus the files that
+#: are matched by name rather than by suffix (``.htaccess``, ``.user.ini``).
+DEFAULT_PATTERNS: list[str] = sorted(WEB_EXTENSIONS | CONFIG_FILENAMES)
 
 _EVENT_FILTER: list[type[FileSystemEvent]] = [
     FileCreatedEvent,
     FileModifiedEvent,
     FileMovedEvent,
 ]
+
+#: Windows flags symlinks and junctions alike as reparse points; a junction is
+#: not a symlink to Python but escapes the watch root just as well.
+REPARSE_POINT_ATTRIBUTE: int = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 
 #: Observer wait granularity. The default (1.0s) makes ``stop()`` block for up
 #: to a second on Windows while the native reader thread unwinds; a shorter
@@ -78,8 +87,11 @@ class Watcher:
       ``debounce_seconds`` after the last event seen for that path.
     - Directories named in ``SKIP_DIRS`` (and everything below them) are
       pruned, mirroring the scan pipeline.
+    - Symbolic links are never followed and events for them are dropped, so a
+      link into another account cannot cause that account's files to be scanned
+      through this watcher.
     - Only files matching ``patterns`` (default: ``DEFAULT_PATTERNS``, the
-      pipeline web extensions plus ``.htaccess``) are emitted.
+      pipeline web extensions plus ``.htaccess``/``.user.ini``) are emitted.
     - Files larger than ``max_size_mb`` are ignored; deletions and files that
       vanish before emission are never reported.
     - ``on_event`` runs on a background thread; exceptions it raises are
@@ -128,7 +140,16 @@ class Watcher:
         self._stop_event = threading.Event()
         observer = Observer(timeout=OBSERVER_TIMEOUT)
         for root in self._roots:
-            observer.schedule(self._handler, str(root), recursive=True, event_filter=_EVENT_FILTER)
+            # follow_symlink=False keeps the observer's own recursive
+            # enumeration from walking into a linked directory (watchdog
+            # defaults to False, but the scanner depends on it, so pin it).
+            observer.schedule(
+                self._handler,
+                str(root),
+                recursive=True,
+                event_filter=_EVENT_FILTER,
+                follow_symlink=False,
+            )
         observer.start()
         self._observer = observer
         self._flusher = threading.Thread(target=self._flush_loop, name="pillar-watcher", daemon=True)
@@ -187,8 +208,29 @@ class Watcher:
         rel = self._relative_to_root(path)
         if rel is None or set(rel.parts[:-1]) & SKIP_DIRS:
             return
+        if self._is_link(path):
+            # A symlinked file is never reported: the scanner would refuse it
+            # anyway, and reporting it would let a link into another account
+            # pull that account's paths into the finding stream.
+            log.debug("watcher: ignoring symlink %s", path)
+            return
         with self._lock:
             self._pending[path] = time.monotonic()
+
+    @staticmethod
+    def _is_link(path: Path) -> bool:
+        """True when *path* is a symlink (or a Windows junction)."""
+        try:
+            if path.is_symlink():
+                return True
+            return bool(
+                getattr(path.stat(follow_symlinks=False), "st_file_attributes", 0)
+                & REPARSE_POINT_ATTRIBUTE
+            )
+        except OSError:
+            # Cannot tell: treat as a link so nothing outside the root is
+            # scanned through it.
+            return True
 
     def _relative_to_root(self, path: Path) -> Path | None:
         """Return ``path`` relative to its watched root, or None if unwatched.
