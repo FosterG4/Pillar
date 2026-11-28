@@ -556,6 +556,47 @@ subtest 'MiniTT escapes nothing on its own' => sub {
 };
 
 # ---------------------------------------------------------------------------
+# CSRF: the CGI must issue its own token
+#
+# cPanel 11.138 ships Cpanel::Security::Authz but it exposes only verify_*
+# authorization helpers -- no token issuer, no verifier. The CGI originally
+# required a token "from cPanel", which rejected every request including the
+# first page load, so the plugin rendered "Request rejected" forever.
+#
+# These check the CGI source directly: it must mint and verify its own token,
+# and it must never echo the request's token back into the page (the
+# chicken-and-egg bug -- the first load has none, so the page rendered an empty
+# hidden field and every later form post failed).
+# ---------------------------------------------------------------------------
+subtest 'CGI issues and verifies its own CSRF token' => sub {
+    my $plugin_dir = File::Spec->catdir( $FindBin::Bin, '..' );
+    my $cgi = File::Spec->catfile(
+        $plugin_dir, 'whostmgr', 'docroot', 'cgi', 'addon_pillar', 'pillar.cgi'
+    );
+    ok( -f $cgi, 'pillar.cgi exists' ) or return;
+
+    open my $fh, '<', $cgi or die "open $cgi: $!";
+    my $src = do { local $/; <$fh> };
+    close $fh;
+
+    like( $src, qr/sub\s+csrf_token_for_session/, 'defines csrf_token_for_session()' );
+    like( $src, qr/_random_token/, 'generates tokens from /dev/urandom' );
+
+    # The page must render the SESSION token, not $params->{token}.
+    like(
+        $src,
+        qr/sub\s+build_base_vars.*?csrf_token_for_session\(\)/s,
+        'build_base_vars renders the session token'
+    );
+
+    # Verify it does not depend on a cPanel token API that does not exist.
+    unlike( $src, qr/verify_token/, 'does not call a non-existent Authz token verifier' );
+
+    # A get with no token must be allowed (the first page load), a post must not.
+    like( $src, qr/missing CSRF token in the form submission/, 'POST without a token is refused' );
+};
+
+# ---------------------------------------------------------------------------
 # done
 # ---------------------------------------------------------------------------
 

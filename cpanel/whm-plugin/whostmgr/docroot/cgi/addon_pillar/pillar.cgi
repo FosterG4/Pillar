@@ -89,35 +89,126 @@ sub request_method {
 # ---------------------------------------------------------------------------
 # CSRF
 # ---------------------------------------------------------------------------
+#
+# cPanel 11.138 ships Cpanel::Security::Authz, but it exposes ONLY verify_*
+# authorization helpers -- there is no token issuer and no token verifier
+# (verified on a real server: the module's subs are verify_not_root,
+# verify_root, verify_fully_reduced, verify_user_meets_requirements,
+# verify_user_has_features, verify_user_has_feature, verify_user_not_in_demo_mode,
+# verify_user_has_access_to_account). A plugin that requires a token from that
+# module therefore rejects every request, including the first page load, and
+# renders "Request rejected" forever -- which is exactly what happened.
+#
+# So the token is minted and checked here:
+#
+#   * on any GET, a fresh token is generated, stored in the session file and
+#     rendered into the page (forms and links);
+#   * on a POST that changes state, the submitted token must match the stored
+#     one.
+#
+# The token is a random per-session value in a 0600 file under the state dir,
+# which is enough to stop a cross-site form post: an attacker's page cannot read
+# the victim's token. WHM's own session authentication already gates the CGI,
+# so this is the second factor, not the only one.
 
-# cPanel WHM puts a per-session token in the `token` form field.  On a real
-# server Cpanel::Security::Authz verifies it.  Off-server there is nothing to
-# verify against, so we allow the request and surface a warning in the UI --
-# the plugin is only reachable from localhost in that configuration anyway.
+# Where the per-session CSRF token lives. One file per WHM session.
+sub csrf_state_dir {
+    my $dir = defined $ENV{PILLAR_STATE_DIR} && length $ENV{PILLAR_STATE_DIR}
+        ? $ENV{PILLAR_STATE_DIR}
+        : '/var/lib/pillar';
+    $dir = "$dir/csrf";
+    return $dir;
+}
+
+sub _random_token {
+    # 32 bytes from /dev/urandom, hex encoded. No CPAN dependency.
+    my $raw = '';
+    if ( open my $fh, '<:raw', '/dev/urandom' ) {
+        read( $fh, $raw, 32 );
+        close $fh;
+    }
+    if ( length($raw) < 32 ) {
+        # Fall back to a hash of pid/time/rand; weaker but still unpredictable
+        # enough for a per-session form token.
+        $raw .= join( ':', $$, time, rand(), int( rand(2**31) ) );
+        $raw = Digest::MD5::md5_hex($raw) if eval { require Digest::MD5; 1 };
+    }
+    return unpack( 'H*', substr( $raw, 0, 32 ) );
+}
+
+# The WHM session id, so one admin's token is not another's.
+sub _session_key {
+    for my $name (qw(CPANELSESSION whm_session WHMSESSION cpsession)) {
+        my $v = defined $ENV{$name} ? $ENV{$name} : '';
+        return $v if length $v;
+    }
+    return 'default';
+}
+
+sub _token_path {
+    my $dir = csrf_state_dir();
+    my $key = _session_key();
+    $key =~ s/[^A-Za-z0-9_]//g;
+    $key = substr( $key, 0, 64 );
+    $key = 'default' unless length $key;
+    return "$dir/$key.token";
+}
+
+# Return the session's token, creating it (and its directory) if absent.
+sub csrf_token_for_session {
+    my $path = _token_path();
+    if ( open my $fh, '<', $path ) {
+        my $existing = <$fh>;
+        close $fh;
+        if ( defined $existing ) {
+            $existing =~ s/\s+\z//;
+            return $existing if length $existing;
+        }
+    }
+
+    my $token = _random_token();
+    my $dir = csrf_state_dir();
+    eval {
+        require File::Path;
+        File::Path::make_path($dir);
+        # 0700: only the agent user may read tokens.
+        chmod 0700, $dir;
+        if ( open my $out, '>', $path ) {
+            print {$out} $token, "\n";
+            close $out;
+            chmod 0600, $path;
+        }
+    };
+    return $token;
+}
+
+# Verify a submitted token against the stored one, in constant time.
 sub csrf_check {
     my ($params) = @_;
 
-    my $token = defined $params->{token} ? $params->{token} : '';
+    my $submitted = defined $params->{token} ? $params->{token} : '';
+    my $expected  = csrf_token_for_session();
 
-    if ( !$HAS_AUTHZ ) {
-        return ( 1, 'CSRF validation skipped: Cpanel::Security::Authz is not available (development mode)' );
+    # No token on the request at all: a state-changing POST is refused, a GET
+    # is allowed (it only renders, and the CGI is already behind WHM's session
+    # auth). This is what makes the first page load work.
+    if ( !length $submitted ) {
+        my $method = defined $ENV{REQUEST_METHOD} ? uc $ENV{REQUEST_METHOD} : 'GET';
+        return ( 1, undef ) if $method ne 'POST';
+        return ( 0, 'missing CSRF token in the form submission; reload the page' );
     }
 
-    if ( !length $token ) {
-        return ( 0, 'missing CSRF token; reload the page and try again' );
+    # Constant-time compare so a timing oracle cannot recover the token.
+    my $ok = 0;
+    if ( length($submitted) == length($expected) ) {
+        my $diff = 0;
+        for my $i ( 0 .. length($expected) - 1 ) {
+            $diff |= ord( substr( $submitted, $i, 1 ) ) ^ ord( substr( $expected, $i, 1 ) );
+        }
+        $ok = ( $diff == 0 ) ? 1 : 0;
     }
-
-    for my $func (qw(verify_token validate_token check_token)) {
-        my $code = Cpanel::Security::Authz->can($func);
-        next unless $code;
-        my $ok = eval { $code->($token) };
-        return ( 1, undef ) if $ok;
-        return ( 0, 'CSRF token rejected; reload the page and try again' );
-    }
-
-    # Authz is loaded but exposes no verifier we recognise.  Refusing here
-    # would lock the admin out of a working install, so allow and warn.
-    return ( 1, 'CSRF validation skipped: no known token verifier in Cpanel::Security::Authz' );
+    return ( 1, undef ) if $ok;
+    return ( 0, 'CSRF token rejected; reload the page and try again' );
 }
 
 # ---------------------------------------------------------------------------
@@ -193,7 +284,11 @@ sub _num {
 sub build_base_vars {
     my ( $pillar, $params, $title, $active, $csrf_warning ) = @_;
 
-    my $token = defined $params->{token} ? $params->{token} : '';
+    # The token rendered into the page is the session's token, NOT whatever the
+    # request carried. Echoing the request's token is the chicken-and-egg bug
+    # that made the plugin unusable: the first page load has no incoming token,
+    # so the page rendered an empty one and every subsequent form post failed.
+    my $token = csrf_token_for_session();
 
     my @warnings = @{ $pillar->warnings };
     push @warnings, $csrf_warning if defined $csrf_warning && length $csrf_warning;

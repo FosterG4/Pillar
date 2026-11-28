@@ -42,7 +42,7 @@ anyone otherwise, the Known gaps list must be empty and the OS matrix in
 
 **Gate: 1044 tests (921 unit + 105 integration), ruff clean, mypy clean (44 files).**
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
-23 WHM, 54 user-plugin, 133 deploy (verified on AlmaLinux 10.3 + cPanel 11.138
+24 WHM, 54 user-plugin, 133 deploy (verified on AlmaLinux 10.3 + cPanel 11.138
 and on Debian 12).
 
 Phase 8 fixed the three defects that made active mode *actively destructive*:
@@ -118,6 +118,26 @@ Rules for future changes:
 
 Verified on AlmaLinux 10.3 + cPanel 11.138: 10/10 attack classes blocked with
 403 and logged `action: block`, 5/5 benign requests served with 200.
+
+**WHM plugin CSRF: cPanel has no token API.** The plugin originally required a
+session token "from cPanel" and called a `verify_token` method on
+`Cpanel::Security::Authz`. On cPanel 11.138 that module exposes **only** the
+`verify_*` authorization helpers — no issuer, no verifier — so every request,
+including the first page load, was rejected and the plugin rendered
+"Request rejected" forever. It itemised as *working* because the unit tests
+never ran it against a real cPanel.
+
+The CGI now mints and verifies its own per-session token
+(`csrf_token_for_session`, 32 bytes from `/dev/urandom`, stored `0600` under
+`<state_dir>/csrf/`, compared in constant time). A `GET` with no token is
+allowed (that is how the first page load gets one); a state-changing `POST`
+without a matching token is refused. WHM's own session authentication still
+gates the CGI, so this is the second factor.
+
+The chicken-and-egg variant is worth remembering: `build_base_vars` used to
+render `$params->{token}` — the *request's* token — so the first load rendered
+an empty hidden field and no later form could ever work. It now always renders
+the session token.
 
 **Cleaner span granularity (mitigated).** `detect_injections()` returns the span
 the *heuristic matched* — for `eval($_POST["cmd"]);` that is `eval($_POST`, not
