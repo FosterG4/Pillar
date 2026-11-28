@@ -12,7 +12,7 @@ machine-learning models, with in-process PHP request blocking.
 > mode on customer sites". Read [Known limitations](#known-limitations) before
 > enabling remediation.
 >
-> **Gate**: 1046 tests collected (941 unit + 105 Docker integration); 1029 passed,
+> **Gate**: 1057 tests collected (952 unit + 105 Docker integration); 1040 passed,
 > 17 skipped. ruff clean, mypy clean (44 files). Deploy suite 133/133, WHM 24/24,
 > user-plugin 54/54, PHP sensor 37/37, phpt 11/11.
 >

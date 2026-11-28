@@ -153,6 +153,24 @@ def build_state(settings: Settings) -> AppState:
     state = AppState(settings=settings)
     settings.ensure_dirs()
 
+    # The C extension reads a line-format rules file, while the shipped pack is
+    # JSON. Generating it here rather than only in cpanel/install-integration.sh
+    # means every install path produces it: RPM, DEB, install.sh, or a hand-built
+    # venv. Without it the extension defines the shared WAF function names with
+    # no rules, the sensor's function_exists guard then skips its own
+    # implementation, and the WAF silently protects nothing. Verified on a real
+    # cPanel host after an RPM install: pillar_waf_rules_count() returned 0.
+    try:
+        from pillar.waf.rules_pack import ensure_installed
+
+        count = ensure_installed(settings.state_dir / "waf-rules" / "pillar.rules")
+        if count:
+            log.info("WAF rule file ready: %d rules", count)
+        elif count is None:
+            log.debug("no WAF rule pack available; the C extension will be unarmed")
+    except Exception:  # noqa: BLE001 - never block start-up for this
+        log.exception("could not prepare the WAF rule file")
+
     try:
         state.cache = IntelCache(settings.resolved_db_path)
         state.db = FindingsDB(settings.resolved_db_path)

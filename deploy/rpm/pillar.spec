@@ -51,6 +51,15 @@ cp -a pillar %{buildroot}%{_prefix}/lib/pillar/pillar
 # pyproject.toml packages it, so it must be installed too or `pip install`
 # of the tree fails (and hub mode cannot work) from an RPM install.
 cp -a pillar_common %{buildroot}%{_prefix}/lib/pillar/pillar_common
+# The WAF rule pack. The C extension reads a line-format file that is generated
+# from this JSON, and without the pack the generation step has nothing to
+# convert: the extension is then loaded, defines the shared WAF functions with
+# no rules, and the sensor's function_exists guard skips its own implementation,
+# so the WAF silently matches nothing. Verified on a real host: an install
+# without this file reports pillar_waf_rules_count() == 0.
+install -d %{buildroot}%{_prefix}/lib/pillar/waf/rules
+install -m 0644 waf/rules/builtin.json \
+    %{buildroot}%{_prefix}/lib/pillar/waf/rules/builtin.json
 cp -a pyproject.toml README.md %{buildroot}%{_prefix}/lib/pillar/
 install -d %{buildroot}%{_prefix}/lib/pillar/deploy/config
 install -m 0644 deploy/config/pillar.env.example \
@@ -202,6 +211,7 @@ exit 0
 %{_prefix}/lib/pillar/README.md
 %{_prefix}/lib/pillar/pillar
 %{_prefix}/lib/pillar/pillar_common
+%{_prefix}/lib/pillar/waf/rules/builtin.json
 %attr(0644,root,root) %{_prefix}/lib/pillar/deploy/config/pillar.env.example
 
 %attr(0644,root,root) %{_unitdir}/pillar-intel.service

@@ -34,5 +34,10 @@ pillar                                usr/share/pillar/src/
 # pyproject.toml packages it, so omitting it makes `pip install` of the tree
 # fail from a .deb install (and hub mode unusable).
 pillar_common                         usr/share/pillar/src/
+# The WAF rule pack. The C extension reads a line-format file generated from
+# this JSON; without the pack the extension is loaded with no rules, shadows the
+# PHP sensor's own implementation via the shared function names, and the WAF
+# matches nothing while looking healthy.
+waf/rules/builtin.json                usr/share/pillar/src/waf/rules/
 pyproject.toml                        usr/share/pillar/src/
 README.md                             usr/share/pillar/src/

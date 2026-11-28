@@ -40,7 +40,7 @@ the Known gaps section.
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 1046 tests (941 unit + 105 integration); 1029 passed, 17 skipped.**
+**Gate: 1057 tests (952 unit + 105 integration); 1040 passed, 17 skipped.**
 ruff clean, mypy clean (44 files).
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
 24 WHM, 54 user-plugin, 133 deploy.
@@ -98,7 +98,7 @@ Rules for future changes:
 
 **Packaging was declared done before it was ever installed.** Phase 6's spec and
 `debian/` directory were validated by reading them. Building and installing the
-actual packages found **eight** defects, every one of which produced an install
+actual packages found **nine** defects, every one of which produced an install
 that reported success while the agent could not work:
 
 1. `/etc/pillar/pillar.env` installed `0600 root:pillar`, so the watcher and API
@@ -127,12 +127,23 @@ that reported success while the agent could not work:
    ignored and the stale copy kept running.
 8. The env template had CRLF in the working tree, so a generated token came out
    44 characters instead of 43 and the API refused to start.
+9. **Neither package shipped `waf/rules/builtin.json`.** The C extension reads a
+   line-format file generated from that JSON, and only
+   `cpanel/install-integration.sh` ever generated it — so an RPM or DEB install
+   left the extension loaded with **0 rules**. Because the extension and the
+   sensor share function names, the sensor's `function_exists` guard then
+   skipped its own implementation and the WAF silently matched nothing. Found by
+   re-running the integration sweep after the RPM install, where
+   `php -r 'echo pillar_waf_rules_count();'` printed `0`. The conversion now
+   lives in `pillar/waf/rules_pack.py` and runs at agent start-up, so every
+   install path arms the WAF; the pack is shipped by both packages too.
 
 The pattern worth remembering: **an installer can exit 0 and still be wrong.**
 Verify by installing, then asserting on the running system — token length,
-`stat` output, `systemctl is-active`, an authenticated API call, and a scan that
-persists a finding. `tests/test_packaging_regressions.py` pins all eight without
-needing a server.
+`stat` output, `systemctl is-active`, an authenticated API call, a scan that
+persists a finding, and `pillar_waf_rules_count() > 0`.
+`tests/test_packaging_regressions.py` and `tests/test_waf_rules_pack.py` pin the
+packaging ones without needing a server.
 
 **WAF: extension and sensor share function names by design.** The C extension
 and the PHP sensor define the *same* functions (`pillar_waf_inspect`,
