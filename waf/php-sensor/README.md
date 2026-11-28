@@ -61,7 +61,7 @@ Then: `systemctl reload ea-php81-php-fpm`
 | `PILLAR_WAF_ML_BLOCK` | `1` | Allow ML verdicts to block (still requires `PILLAR_WAF_MODE=block`) |
 | `PILLAR_WAF_ML_TIMEOUT_MS` | `150` | Hard timeout for the ML call, clamped to 10–2000 ms |
 | `PILLAR_WAF_SITE` | *(derived)* | Site id for the per-site baseline; defaults to the vhost |
-| `PILLAR_API_TOKEN` | *(empty)* | Bearer token for the agent API. **ML is skipped when empty** |
+| `PILLAR_API_TOKEN` | *(empty)* | Bearer token for the agent API — used for ML scoring **and** for the `/waf/event` and `/waf/upload-check` posts. Empty: ML is skipped and event/upload posts are sent unauthenticated (the agent rejects them) |
 
 ## Machine-learning scoring
 
@@ -127,10 +127,19 @@ a self-contained subset so it protects even when the agent is down.
 
 ## Agent endpoints used
 
-- `POST {agent}/waf/event` — fire-and-forget block-worthy hit report (300 ms timeout)
-- `POST {agent}/waf/upload-check` — `{"hashes": [...]}` → `{"verdicts": [{"verdict": "malicious"}]}` (500 ms timeout)
+All three posts carry the same bearer credentials as the ML call —
+`Authorization: Bearer {PILLAR_API_TOKEN}` — because the agent's control plane
+rejects unauthenticated requests with 401. The header is only sent when the
+token is non-empty; a sensor with no token configured sends no `Authorization`
+header at all (never an empty `Bearer `).
 
-Both fail silently when the agent is unreachable.
+- `POST {agent}/waf/event` — fire-and-forget block-worthy hit report (300 ms timeout)
+- `POST {agent}/waf/upload-check` — `{"hashes": [...]}` → `{"verdicts": [{"verdict": "malicious"}]}` (500 ms timeout). A `malicious` verdict blocks the upload in block mode. `pillar_waf_agent_request()` returns the response body; `pillar_waf_agent_post()` is the bool wrapper used by the fire-and-forget event posts.
+
+Both fail silently when the agent is unreachable, returns an error, or rejects
+the token: one attempt, bounded timeout, no retries, nothing thrown, and no
+change to the request being served. A missing or wrong token therefore makes
+event reporting and upload checking inert — it never breaks the site.
 
 ## Testing
 
@@ -138,11 +147,13 @@ Both fail silently when the agent is unreachable.
 php test-sensor.php
 ```
 
-20 self-contained cases: detection per rule family, clean-traffic zero-hit,
+37 self-contained cases: detection per rule family, clean-traffic zero-hit,
 evidence privacy caps, monitor/block gating, log format, include guard,
-weird-input survival. Exits nonzero on failure.
+weird-input survival, and the outgoing agent requests (bearer token sent, no
+header without a token, fail-open when the agent is unreachable, and a
+`malicious` upload verdict reaching the block decision).
 
-Validated on PHP 8.1.34, 8.2.35 (NTS, no mbstring), 8.3.33 — 20/20 on all.
+Validated on PHP 8.1, 8.2, 8.3, 8.4 — 37/37 on all.
 
 ## End-to-end smoke test
 

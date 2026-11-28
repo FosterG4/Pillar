@@ -89,6 +89,100 @@ function pillar_test_reset_superglobals(): void
     unset($_SERVER['HTTP_USER_AGENT'], $_SERVER['REQUEST_URI'], $_SERVER['REQUEST_METHOD'], $_SERVER['REMOTE_ADDR']);
 }
 
+/* ------------------------------------------------------------------ */
+/* Outgoing-request capture                                            */
+/*                                                                     */
+/* pillar_waf_agent_post() builds a real `http` stream context and      */
+/* hands it to file_get_contents(). Pointing PILLAR_AGENT_URL at this   */
+/* userland wrapper makes the send local and records exactly what would */
+/* have gone on the wire (method, headers, body, timeout), so the       */
+/* Authorization behaviour is asserted without a network round-trip.    */
+/* ------------------------------------------------------------------ */
+class Pillar_Test_Capture_Wrapper
+{
+    /** @var array<int, array<string, mixed>> Captured requests, in order. */
+    public static $captures = [];
+
+    /** @var string Body handed back to the caller (simulated response). */
+    public static $response = '{}';
+
+    /** @var resource|null Set by PHP before stream_open() when a context is passed. */
+    public $context;
+
+    /** @var string */
+    private $data = '';
+
+    /** @var int */
+    private $pos = 0;
+
+    public static function reset(string $response = '{}'): void
+    {
+        self::$captures = [];
+        self::$response = $response;
+    }
+
+    /** @return array<string, mixed>|null */
+    public static function last(): ?array
+    {
+        $n = count(self::$captures);
+        return $n === 0 ? null : self::$captures[$n - 1];
+    }
+
+    /**
+     * @param string $path
+     * @param string $mode
+     * @param int    $options
+     * @param string $opened_path
+     */
+    public function stream_open($path, $mode, $options, &$opened_path): bool
+    {
+        $http = [];
+        if (is_resource($this->context)) {
+            $opts = stream_context_get_options($this->context);
+            if (is_array($opts['http'] ?? null)) {
+                $http = $opts['http'];
+            }
+        }
+        self::$captures[] = [
+            'path' => (string) $path,
+            'method' => (string) ($http['method'] ?? ''),
+            'header' => (string) ($http['header'] ?? ''),
+            'content' => (string) ($http['content'] ?? ''),
+            'timeout' => (float) ($http['timeout'] ?? 0.0),
+        ];
+        $this->data = self::$response;
+        $this->pos = 0;
+        return true;
+    }
+
+    /** @param int $count */
+    public function stream_read($count)
+    {
+        $chunk = substr($this->data, $this->pos, (int) $count);
+        $this->pos += strlen($chunk);
+        return $chunk;
+    }
+
+    public function stream_eof(): bool
+    {
+        return $this->pos >= strlen($this->data);
+    }
+
+    public function stream_close(): void
+    {
+    }
+}
+
+/** Scheme used to stand in for the agent in capture cases. */
+const PILLAR_TEST_CAPTURE_SCHEME = 'pillarcapture';
+
+if (!in_array(PILLAR_TEST_CAPTURE_SCHEME, stream_get_wrappers(), true)) {
+    stream_wrapper_register(PILLAR_TEST_CAPTURE_SCHEME, 'Pillar_Test_Capture_Wrapper');
+}
+
+/** Agent URL that routes pillar_waf_agent_post() into the capture wrapper. */
+const PILLAR_TEST_CAPTURE_URL = 'pillarcapture://agent';
+
 echo "Pillar WAF sensor test harness\n";
 echo str_repeat('=', 60) . "\n";
 
@@ -482,6 +576,145 @@ pillar_test_case('ML timeout clamped to 10..2000 ms', [
     pillar_test_env(['PILLAR_WAF_ML_TIMEOUT_MS' => '1']);
     $lo = pillar_waf_ml_timeout_ms();
     return $hi === 2000 && $lo === 10;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 33: agent post carries the bearer token                        */
+/* ------------------------------------------------------------------ */
+$pillar_test_token = 'test-token-not-a-real-credential-0000';
+pillar_test_reset_superglobals();
+pillar_test_case('Agent post sends Authorization: Bearer <token>', [
+    'PILLAR_AGENT_URL' => PILLAR_TEST_CAPTURE_URL,
+    'PILLAR_API_TOKEN' => $pillar_test_token,
+], function () use ($pillar_test_token): bool {
+    Pillar_Test_Capture_Wrapper::reset('{}');
+    $ok = pillar_waf_agent_post('/waf/event', ['rule' => 'PILLAR_SQLI'], 300);
+    $cap = Pillar_Test_Capture_Wrapper::last();
+    if ($ok !== true || $cap === null) {
+        return false;
+    }
+    $header = (string) $cap['header'];
+    // The exact header line the sensor emits, followed by CRLF.
+    if (strpos($header, 'Authorization: Bearer ' . $pillar_test_token . "\r\n") === false) {
+        return false;
+    }
+    // Pre-existing headers must survive.
+    if (strpos($header, "Content-Type: application/json\r\n") === false) {
+        return false;
+    }
+    if (strpos($header, "Connection: close\r\n") === false) {
+        return false;
+    }
+    return $cap['path'] === PILLAR_TEST_CAPTURE_URL . '/waf/event'
+        && $cap['method'] === 'POST'
+        && $cap['content'] === '{"rule":"PILLAR_SQLI"}'
+        && $cap['timeout'] > 0.0 && $cap['timeout'] <= 0.3;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 34: no token -> no Authorization header at all                 */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('Agent post sends no Authorization header without a token', [
+    'PILLAR_AGENT_URL' => PILLAR_TEST_CAPTURE_URL,
+    'PILLAR_API_TOKEN' => '',
+], function (): bool {
+    Pillar_Test_Capture_Wrapper::reset('{}');
+    $ok = pillar_waf_agent_post('/waf/event', ['rule' => 'PILLAR_SQLI'], 300);
+    $cap = Pillar_Test_Capture_Wrapper::last();
+    if ($ok !== true || $cap === null) {
+        return false;
+    }
+    $header = (string) $cap['header'];
+    if (stripos($header, 'authorization') !== false) {
+        return false; // no header, not even an empty one
+    }
+    if (stripos($header, 'bearer') !== false) {
+        return false; // never "Bearer " with nothing after it
+    }
+    return strpos($header, "Content-Type: application/json\r\n") !== false
+        && strpos($header, "Connection: close\r\n") !== false;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 35: upload check posts with the same bearer token              */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('Upload check post carries the bearer token', [
+    'PILLAR_WAF_MODE' => 'monitor',
+    'PILLAR_WAF_UPLOAD_CHECK' => '1',
+    'PILLAR_AGENT_URL' => PILLAR_TEST_CAPTURE_URL,
+    'PILLAR_API_TOKEN' => $pillar_test_token,
+], function () use ($pillar_test_token): bool {
+    Pillar_Test_Capture_Wrapper::reset('{"verdicts":[]}');
+    $tmp = tempnam(sys_get_temp_dir(), 'pillar');
+    if ($tmp === false) {
+        return false;
+    }
+    file_put_contents($tmp, 'harmless upload test bytes');
+    $_FILES['doc'] = [
+        'name' => 'doc.pdf',
+        'type' => 'application/pdf',
+        'tmp_name' => $tmp,
+        'error' => 0,
+        'size' => 28,
+    ];
+    pillar_waf_upload_check();
+    @unlink($tmp);
+    $_FILES = [];
+    $cap = Pillar_Test_Capture_Wrapper::last();
+    if ($cap === null) {
+        return false;
+    }
+    return $cap['path'] === PILLAR_TEST_CAPTURE_URL . '/waf/upload-check'
+        && strpos((string) $cap['content'], '"hashes"') !== false
+        && strpos((string) $cap['header'], 'Authorization: Bearer ' . $pillar_test_token . "\r\n") !== false;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 36: unreachable agent still fails open with a token set        */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('Agent post fails open when the agent is unreachable', [
+    'PILLAR_AGENT_URL' => 'http://127.0.0.1:1',   // nothing listens here
+    'PILLAR_API_TOKEN' => $pillar_test_token,
+], function (): bool {
+    // A configured token must not turn a dead/timed-out agent into a throw,
+    // a retry, or anything other than a quiet `false`.
+    $started = microtime(true);
+    $r = pillar_waf_agent_post('/waf/event', ['rule' => 'PILLAR_SQLI'], 50);
+    $elapsed = microtime(true) - $started;
+    return $r === false && $elapsed < 2.0;
+});
+
+/* ------------------------------------------------------------------ */
+/* Case 37: a malicious verdict from the agent actually blocks         */
+/* ------------------------------------------------------------------ */
+pillar_test_reset_superglobals();
+pillar_test_case('A malicious upload verdict reaches the block decision', [
+    'PILLAR_WAF_MODE' => 'block',
+    'PILLAR_WAF_UPLOAD_CHECK' => '1',
+    'PILLAR_AGENT_URL' => PILLAR_TEST_CAPTURE_URL,
+    'PILLAR_API_TOKEN' => $pillar_test_token,
+], function (): bool {
+    // The regression this exists for: pillar_waf_agent_post() returns a bool,
+    // and (string) true is "1", which json_decode() never turns into an array.
+    // Upload checking therefore returned before inspecting any verdict, so no
+    // malicious upload could ever be blocked. Blocking is not observable in
+    // test mode (pillar_waf_block() returns instead of exiting), so assert on
+    // the response body the decision is derived from.
+    Pillar_Test_Capture_Wrapper::reset(
+        '{"count":1,"verdicts":[{"hash":"aa","verdict":"malicious","source":"malwarebazaar"}],'
+        . '"degraded":false}'
+    );
+    $body = pillar_waf_agent_request('/waf/upload-check', ['hashes' => ['aa']], 500);
+    if (!is_string($body)) {
+        return false; // must be the response body, never the string "1"
+    }
+    $data = json_decode($body, true);
+    return is_array($data)
+        && is_array($data['verdicts'] ?? null)
+        && strtolower((string) $data['verdicts'][0]['verdict']) === 'malicious';
 });
 
 echo str_repeat('=', 60) . "\n";

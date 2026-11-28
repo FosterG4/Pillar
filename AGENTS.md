@@ -30,13 +30,13 @@ A self-hosted antimalware + WAF platform for cPanel hosting servers.
 | 6 | Packaging, docs, integration tests | ✅ done |
 | 7 | ML detection (dual model) | ✅ done |
 
-**Gate: 460 tests (362 unit + 98 integration), ruff clean, mypy clean (39 files).**
-Plus 32/32 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
+**Gate: 494 tests (390 unit + 104 integration), ruff clean, mypy clean (40 files).**
+Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
 23 WHM, 54 user-plugin, 111 deploy.
 
 ### Known gaps
 
-The Phase 7 `p8-*` items are closed:
+The `p8-*` items and the upload-check gap are closed:
 
 - `pillar watch` combines `WatchRegistry.active_roots()` with
   `--path` / `PILLAR_WATCH_PATHS`.
@@ -48,9 +48,14 @@ The Phase 7 `p8-*` items are closed:
 - `waf/ext/README.md` documents all four INI settings.
 - `PILLAR_ML_BASELINE_EXACT_CACHE` can disable the exact-value cache, and
   loading with it off drops values already on disk.
-
-Still open: the PHP sensor posts to `/waf/upload-check`, which the agent does
-not serve (the sensor fails open, so upload checking is inert).
+- The agent serves `POST /waf/upload-check` and the PHP sensor authenticates
+  every agent post with `PILLAR_API_TOKEN`, so upload checking works end to end
+  when `PILLAR_WAF_UPLOAD_CHECK=1`. Found and fixed as three separate bugs:
+  the endpoint did not exist, the sensor sent no bearer token, and
+  `pillar_waf_upload_check()` fed a bool into `json_decode()`. The last one
+  meant upload checking could never have blocked anything even once the first
+  two were fixed — cover that class of bug with an e2e test, not just the
+  endpoint's unit tests.
 
 ## Use multiple agents
 
@@ -163,15 +168,19 @@ Every phase must pass all of this before it is considered done:
 
 ```powershell
 cd D:\project\Pillar
-.\.venv\Scripts\python.exe -m pytest          # all tests, incl. integration
-.\.venv\Scripts\python.exe -m ruff check .    # lint
-.\.venv\Scripts\python.exe -m mypy pillar     # types
+.\.venv\Scripts\python.exe -m pytest -o addopts=   # all tests, incl. integration
+.\.venv\Scripts\python.exe -m ruff check .         # lint
+.\.venv\Scripts\python.exe -m mypy pillar          # types
 ```
+
+`addopts = "-q"` is set in `pyproject.toml`, so a bare `pytest -q` becomes
+`-qq` and **hides the summary line**. Pass `-o addopts=` (as above) or `-v`
+when you need the counts.
 
 Plus, for the WAF components:
 
 ```powershell
-# PHP sensor — 32 cases, must pass on 8.1/8.2/8.3/8.4
+# PHP sensor — 37 cases, must pass on 8.1/8.2/8.3/8.4
 docker run --rm -v D:\project\Pillar\waf\php-sensor:/src -w /src php:8.3-cli php test-sensor.php
 
 # C extension — 11 phpt cases, must pass on 8.1/8.2/8.3/8.4

@@ -6,9 +6,11 @@ token is configured.
 
 Design rules:
 
-* **Fail-open on the request path.** ``/waf/inspect`` is called by the PHP
-  sensor on every request. If the detector is unavailable it returns
-  ``action=allow, degraded=true`` with HTTP 200 — never a 500.
+* **Fail-open on the request path.** ``/waf/inspect`` and
+  ``/waf/upload-check`` are called by the PHP sensor on the request path. If
+  the detector or the intel cache is unavailable they return a benign answer
+  (``action=allow`` / ``verdict=unknown``) with ``degraded=true`` and HTTP 200
+  — never a 500.
 * **Fail-closed on the control plane.** ``/scan``, ``/quarantine/*`` and the
   policy endpoints require auth and reject paths outside the allowlist.
 * **No internal leakage.** Unhandled exceptions become a generic 500; the
@@ -56,6 +58,9 @@ from pillar.api.schemas import (
     WafObserveRequest,
     WafObserveResponse,
     WafSignalModel,
+    WafUploadCheckRequest,
+    WafUploadCheckResponse,
+    WafUploadVerdictModel,
     WatchAccountModel,
     WatchListResponse,
     WatchRegisterRequest,
@@ -527,6 +532,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             observed=len(body.params),
             ready=baseline.is_ready,
             observations=int(stats.get("observations", 0)),
+        )
+
+    @app.post(
+        "/waf/upload-check",
+        response_model=WafUploadCheckResponse,
+        tags=["waf"],
+        dependencies=[Depends(require_token)],
+    )
+    async def post_waf_upload_check(
+        request: Request, body: WafUploadCheckRequest
+    ) -> WafUploadCheckResponse:
+        """Check uploaded-file SHA-256 hashes against the threat-intel cache.
+
+        Called by the PHP sensor while handling an upload with a hard 500 ms
+        timeout, so this endpoint never fails: an unavailable cache or a failed
+        lookup yields ``unknown`` verdicts with ``degraded=true``.
+        """
+        state = _state(request)
+        cache = state.cache
+        degraded = cache is None
+        verdicts: list[WafUploadVerdictModel] = []
+        for raw in body.hashes:
+            value = raw.lower()
+            source: str | None = None
+            if cache is not None:
+                try:
+                    indicator = cache.lookup_hash(value)
+                except Exception:
+                    log.exception("intel lookup failed; treating the upload hash as unknown")
+                    degraded = True
+                else:
+                    if indicator is not None:
+                        source = indicator.source
+            if source is None:
+                verdicts.append(WafUploadVerdictModel(hash=value, verdict="unknown", source=None))
+            else:
+                verdicts.append(
+                    WafUploadVerdictModel(hash=value, verdict="malicious", source=source)
+                )
+
+        return WafUploadCheckResponse(
+            count=len(verdicts),
+            verdicts=verdicts,
+            degraded=degraded,
         )
 
     # --- ML -------------------------------------------------------------

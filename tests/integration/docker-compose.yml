@@ -63,6 +63,9 @@ services:
       PILLAR_API_TOKEN: ${PILLAR_API_TOKEN:-integration-token-0123456789abcdef}
       PILLAR_WAF_ML: "1"
       PILLAR_WAF_ML_TIMEOUT_MS: "1000"
+      # Upload checking is off by default in production; the e2e suite turns it
+      # on so the sensor -> agent -> intel-cache path is exercised for real.
+      PILLAR_WAF_UPLOAD_CHECK: "1"
       PILLAR_WAF_SITE: integration.test
       PILLAR_DOCROOT: /home/alice/public_html
     volumes:

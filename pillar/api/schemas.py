@@ -8,9 +8,10 @@ shapes are deliberately stable.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 #: Policy mode accepted by ``POST /scan``.
 ScanMode = Literal["detect-only", "active"]
@@ -20,6 +21,9 @@ VerdictName = Literal["clean", "suspicious", "malicious"]
 
 #: Actions the WAF detector can recommend.
 WafAction = Literal["allow", "log", "block"]
+
+#: Verdicts ``POST /waf/upload-check`` can return for an uploaded file hash.
+UploadVerdict = Literal["malicious", "unknown"]
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +337,64 @@ class WafObserveResponse(BaseModel):
     observed: int = Field(description="Number of parameters fed into the baseline.")
     ready: bool = Field(description="Whether the baseline now holds enough samples to score.")
     observations: int = Field(description="Total observations recorded for the site.")
+
+
+#: Upload hashes are SHA-256 digests in hex. The PHP sensor computes them
+#: itself, so anything else is a caller bug and must fail loudly with 422.
+_SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}")
+
+
+class WafUploadCheckRequest(BaseModel):
+    """Body of ``POST /waf/upload-check`` — the PHP sensor's upload hash batch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hashes: list[str] = Field(
+        min_length=1,
+        max_length=100,
+        description="SHA-256 hashes of the uploaded temporary files, hex encoded.",
+        examples=[["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]],
+    )
+
+    @field_validator("hashes")
+    @classmethod
+    def _require_sha256_hex(cls, value: list[str]) -> list[str]:
+        # The offending value is deliberately not echoed: a rejected body can be
+        # arbitrarily large and its content is of no use to the caller.
+        for item in value:
+            if _SHA256_HEX.fullmatch(item) is None:
+                raise ValueError("every hash must be a 64-character hexadecimal sha256 digest")
+        return value
+
+
+class WafUploadVerdictModel(BaseModel):
+    """Intel verdict for one uploaded file hash."""
+
+    hash: str = Field(
+        description="The input hash, lowercased.",
+        examples=["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"],
+    )
+    verdict: UploadVerdict = Field(
+        description="``malicious`` when the intel cache knows the hash, else ``unknown``."
+    )
+    source: str | None = Field(
+        default=None,
+        description="Intel source that reported the hash, or ``null`` for ``unknown``.",
+        examples=["malwarebazaar"],
+    )
+
+
+class WafUploadCheckResponse(BaseModel):
+    """Result of ``POST /waf/upload-check``, parsed by the PHP sensor."""
+
+    count: int = Field(description="Number of verdicts; one per input hash.")
+    verdicts: list[WafUploadVerdictModel] = Field(
+        description="One verdict per input hash, in input order.",
+    )
+    degraded: bool = Field(
+        default=False,
+        description="True when the intel cache was unavailable or a lookup failed.",
+    )
 
 
 # ---------------------------------------------------------------------------

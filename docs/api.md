@@ -125,6 +125,7 @@ with `422` instead of being silently ignored.
 | `GET` | `/waf/events` | yes | Recent WAF events |
 | `POST` | `/waf/inspect` | yes | Score a request (rules + both ML models) |
 | `POST` | `/waf/observe` | yes | Feed a benign request into a site baseline |
+| `POST` | `/waf/upload-check` | yes | Check uploaded file hashes against intel |
 | `GET` | `/ml/status` | yes | Model metadata, thresholds, baseline sites |
 | `GET` | `/watch` | yes | Accounts the real-time watcher covers |
 | `POST` | `/watch/register` | yes | Register an account's web roots |
@@ -646,6 +647,66 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 
 ---
 
+### `POST /waf/upload-check`
+
+Check the SHA-256 hashes of uploaded files against the threat-intel cache. The
+PHP sensor calls this while handling an upload, with a hard 500 ms timeout.
+
+Request body:
+
+```json
+{"hashes": ["275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"]}
+```
+
+| Field | Type | Required | Constraint |
+|---|---|---|---|
+| `hashes` | list[str] | **yes** | 1–100 items, each a 64-character hexadecimal SHA-256 |
+
+Response `200`:
+
+```json
+{
+  "count": 1,
+  "verdicts": [
+    {
+      "hash": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+      "verdict": "malicious",
+      "source": "malwarebazaar"
+    }
+  ],
+  "degraded": false
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `verdict` | `malicious` when the intel cache knows the hash, otherwise `unknown` |
+| `source` | The feed that reported the hash, or `null` |
+| `degraded` | `true` when the intel cache was unavailable or a lookup failed |
+
+**Never fails the caller.** An unavailable cache, or a lookup that raises,
+yields `unknown` verdicts with `degraded: true` and HTTP 200 — the sensor then
+fails open and serves the upload.
+
+| Status | When |
+|---|---|
+| `200` | Checked (possibly degraded) |
+| `401` | Missing or wrong bearer token |
+| `422` | `hashes` empty, more than 100 items, or not a hex SHA-256 |
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"hashes":["275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"]}' \
+  http://127.0.0.1:8410/waf/upload-check | jq
+```
+
+> Off by default: the sensor only calls this when an operator sets
+> `PILLAR_WAF_UPLOAD_CHECK=1`. It authenticates with `PILLAR_API_TOKEN`, the
+> same setting the ML call uses.
+
+---
+
 ### `GET /ml/status`
 
 Supervised model metadata, active thresholds and baseline sites.
@@ -843,20 +904,16 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 
 ---
 
-## Endpoints the consumers expect but the agent does not serve
+## Every endpoint a consumer calls is served
 
-These are referenced by code in this repository and return `404` today. They
-are listed so you can tell a missing feature from a misconfiguration.
+The PHP sensor, the cPanel plugins and the CLI only call paths this API
+implements. `/waf/inspect`, `/waf/upload-check`, `/waf/event` and `/watch/*`
+exist at the root and under `/api/v1` (the prefix is stripped in middleware).
 
-| Method | Path | Referenced by | Effect of the 404 |
-|---|---|---|---|
-| `POST` | `/waf/upload-check` | `waf/php-sensor/pillar-sensor.php` | Upload checking never blocks |
-
-`/waf/inspect`, `/waf/event` and `/watch/*` **do** exist, at the root and under
-`/api/v1` (the prefix is stripped in middleware).
-
-Every consumer fails open on a 404, so none of these break a site or a cPanel
-operation. They do mean the feature is inert.
+All of them require the bearer token, and every consumer fails open: a 401, a
+404 or a timeout means "no signal", never a broken site or a failed cPanel
+operation. The one feature that is off until an operator asks for it is upload
+checking, which needs `PILLAR_WAF_UPLOAD_CHECK=1` in the sensor's environment.
 
 ---
 
@@ -917,6 +974,11 @@ curl -s -X POST -H "$AUTH" -H "$JSON" \
 # waf observe
 curl -s -X POST -H "$AUTH" -H "$JSON" \
   -d '{"site":"shop.example.com","params":{"q":"blue shoes"}}' "$BASE/waf/observe" | jq
+
+# waf upload-check (what the PHP sensor sends for an uploaded file)
+curl -s -X POST -H "$AUTH" -H "$JSON" \
+  -d '{"hashes":["275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"]}' \
+  "$BASE/waf/upload-check" | jq
 
 # ml status
 curl -s -H "$AUTH" "$BASE/ml/status" | jq

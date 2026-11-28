@@ -392,7 +392,60 @@ function pillar_waf_log_event(string $rule_id, string $severity, string $action,
 
 /* -------------------------------------------------------------------------
  * Agent communication (fire-and-forget, short timeouts)
+ *
+ * The agent's control plane authenticates every request with the API token
+ * (`require_token` -> 401), so an unauthenticated post is silently dropped.
+ * Both event reporting and upload checking therefore reuse the same bearer
+ * token as the ML call: `pillar_waf_ml_token()` (PILLAR_API_TOKEN). There is
+ * exactly one token setting; do not add a second one.
+ *
+ * The token is only sent when non-empty — an empty `Bearer ` header is both
+ * useless and invalid. All existing guarantees hold: bounded timeout, single
+ * attempt, no retries, and total silence on failure.
  * ---------------------------------------------------------------------- */
+
+/**
+ * POST to the agent and return the response body, or null on any failure.
+ *
+ * Separate from `pillar_waf_agent_post()` because callers that only care
+ * whether the post landed want a bool, while callers that must read the
+ * response (upload checking) need the body. `pillar_waf_agent_post()` returning
+ * a bool that was then fed to `json_decode()` is exactly how upload checking
+ * silently became inert: `(string) true` is `"1"`, which never decodes to an
+ * array.
+ *
+ * @param array<string, mixed> $payload
+ */
+if (!function_exists('pillar_waf_agent_request')) {
+function pillar_waf_agent_request(string $path, array $payload, int $timeout_ms): ?string
+{
+    try {
+        $url = pillar_waf_agent_url() . $path;
+        if ($url === $path) {
+            return null;
+        }
+        $header = "Content-Type: application/json\r\n";
+        $token = pillar_waf_ml_token();
+        if ($token !== '') {
+            $header .= 'Authorization: Bearer ' . $token . "\r\n";
+        }
+        $header .= "Connection: close\r\n";
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'POST',
+                'header' => $header,
+                'content' => pillar_waf_json($payload),
+                'timeout' => $timeout_ms / 1000,
+                'ignore_errors' => true,
+            ],
+        ]);
+        $resp = @file_get_contents($url, false, $ctx);
+        return $resp === false ? null : (string) $resp;
+    } catch (\Throwable $e) {
+        return null;
+    }
+}
+}
 
 /**
  * @param array<string, mixed> $payload
@@ -400,25 +453,7 @@ function pillar_waf_log_event(string $rule_id, string $severity, string $action,
 if (!function_exists('pillar_waf_agent_post')) {
 function pillar_waf_agent_post(string $path, array $payload, int $timeout_ms): bool
 {
-    try {
-        $url = pillar_waf_agent_url() . $path;
-        if ($url === $path) {
-            return false;
-        }
-        $ctx = stream_context_create([
-            'http' => [
-                'method' => 'POST',
-                'header' => "Content-Type: application/json\r\nConnection: close\r\n",
-                'content' => pillar_waf_json($payload),
-                'timeout' => $timeout_ms / 1000,
-                'ignore_errors' => true,
-            ],
-        ]);
-        $resp = @file_get_contents($url, false, $ctx);
-        return $resp !== false;
-    } catch (\Throwable $e) {
-        return false;
-    }
+    return pillar_waf_agent_request($path, $payload, $timeout_ms) !== null;
 }
 }
 
@@ -774,11 +809,11 @@ function pillar_waf_upload_check(): void
         if ($hashes === []) {
             return;
         }
-        $resp = pillar_waf_agent_post('/waf/upload-check', ['hashes' => $hashes], 500);
-        if ($resp === false) {
+        $resp = pillar_waf_agent_request('/waf/upload-check', ['hashes' => $hashes], 500);
+        if ($resp === null) {
             return;
         }
-        $data = json_decode((string) $resp, true);
+        $data = json_decode($resp, true);
         if (!is_array($data)) {
             return;
         }

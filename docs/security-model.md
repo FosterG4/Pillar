@@ -392,8 +392,9 @@ Pillar's WAF inspects PHP request parameters. It does not inspect:
 - attacks against a CGI/Perl/Python application on the same vhost,
 - attacks that arrive over a protocol the sensor never sees (WebSocket frames
   after the handshake, raw TCP),
-- attacks in file uploads unless `PILLAR_WAF_UPLOAD_CHECK=1` **and** the agent
-  serves `/waf/upload-check` (it does not today),
+- attacks in file uploads unless the operator sets `PILLAR_WAF_UPLOAD_CHECK=1`;
+  the agent then serves `/waf/upload-check` and the sensor blocks on a
+  `malicious` verdict from the intel cache,
 - attacks that exploit a vulnerability in the web server itself.
 
 The scanner covers files on disk. It does not cover runtime memory, and it does

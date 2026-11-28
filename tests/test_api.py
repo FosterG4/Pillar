@@ -39,6 +39,21 @@ def auth(token: str = TOKEN) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def seed_intel_hash(settings: Settings, value: str, source: str = "malwarebazaar") -> None:
+    """Write one sha256 indicator into the agent's intel database.
+
+    A fresh connection is opened in the test thread: the app's own
+    ``IntelCache`` connection is bound to the event-loop thread.
+    """
+    from pillar.intel.cache import Indicator, IntelCache
+
+    cache = IntelCache(settings.resolved_db_path)
+    try:
+        cache.upsert_many([Indicator(value=value.lower(), itype="sha256", source=source)])
+    finally:
+        cache.close()
+
+
 class TestHealth:
     def test_health_needs_no_auth(self, client: TestClient) -> None:
         resp = client.get("/health")
@@ -286,6 +301,109 @@ class TestWafObserve:
     def test_observe_requires_site(self, client: TestClient) -> None:
         resp = client.post("/waf/observe", json={"params": {}}, headers=auth())
         assert resp.status_code == 422
+
+
+class TestWafUploadCheck:
+    """The PHP sensor posts uploaded tmp-file hashes here with a 500 ms budget."""
+
+    known = "0123456789abcdef" * 4  # 64 hex chars
+
+    def test_requires_token(self, client: TestClient) -> None:
+        resp = client.post("/waf/upload-check", json={"hashes": [self.known]})
+        assert resp.status_code == 401
+        assert resp.headers.get("www-authenticate") == "Bearer"
+
+    def test_known_hash_is_malicious(self, client: TestClient, settings: Settings) -> None:
+        seed_intel_hash(settings, self.known, "malwarebazaar")
+        resp = client.post(
+            "/waf/upload-check", json={"hashes": [self.known.upper()]}, headers=auth()
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["count"] == 1
+        assert body["degraded"] is False
+        verdict = body["verdicts"][0]
+        assert verdict["hash"] == self.known  # lowercased
+        assert verdict["verdict"] == "malicious"
+        assert verdict["source"] == "malwarebazaar"
+
+    def test_unknown_hash(self, client: TestClient) -> None:
+        resp = client.post("/waf/upload-check", json={"hashes": ["f" * 64]}, headers=auth())
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["count"] == 1
+        assert body["degraded"] is False
+        assert body["verdicts"][0]["verdict"] == "unknown"
+        assert body["verdicts"][0]["source"] is None
+
+    def test_verdicts_keep_input_order(self, client: TestClient, settings: Settings) -> None:
+        seed_intel_hash(settings, self.known)
+        hashes = ["f" * 64, self.known, "0" * 64]
+        body = client.post(
+            "/waf/upload-check", json={"hashes": hashes}, headers=auth()
+        ).json()
+        assert body["count"] == 3
+        assert [v["hash"] for v in body["verdicts"]] == hashes
+        assert [v["verdict"] for v in body["verdicts"]] == ["unknown", "malicious", "unknown"]
+
+    @pytest.mark.parametrize("bad", ["a" * 63, "a" * 65, "g" * 64, "", "not-a-hash"])
+    def test_malformed_hash_is_422(self, client: TestClient, bad: str) -> None:
+        resp = client.post("/waf/upload-check", json={"hashes": [bad]}, headers=auth())
+        assert resp.status_code == 422
+
+    def test_empty_list_is_422(self, client: TestClient) -> None:
+        resp = client.post("/waf/upload-check", json={"hashes": []}, headers=auth())
+        assert resp.status_code == 422
+
+    def test_more_than_100_hashes_is_422(self, client: TestClient) -> None:
+        hashes = [f"{i:064x}" for i in range(101)]
+        resp = client.post("/waf/upload-check", json={"hashes": hashes}, headers=auth())
+        assert resp.status_code == 422
+
+    def test_100_hashes_accepted(self, client: TestClient) -> None:
+        hashes = [f"{i:064x}" for i in range(100)]
+        resp = client.post("/waf/upload-check", json={"hashes": hashes}, headers=auth())
+        assert resp.status_code == 200
+        assert resp.json()["count"] == 100
+
+    def test_rejects_unknown_field(self, client: TestClient) -> None:
+        resp = client.post(
+            "/waf/upload-check", json={"hashes": [self.known], "nope": 1}, headers=auth()
+        )
+        assert resp.status_code == 422
+
+    def test_cache_missing_degrades(self, settings: Settings) -> None:
+        app = create_app(settings)
+        with TestClient(app) as c:
+            c.app.state.pillar.cache = None  # type: ignore[union-attr]
+            resp = c.post(
+                "/waf/upload-check", json={"hashes": [self.known, "f" * 64]}, headers=auth()
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["degraded"] is True
+            assert body["count"] == 2
+            assert [v["verdict"] for v in body["verdicts"]] == ["unknown", "unknown"]
+            assert all(v["source"] is None for v in body["verdicts"])
+
+    def test_lookup_error_degrades(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache = client.app.state.pillar.cache  # type: ignore[union-attr]
+        assert cache is not None
+
+        def _boom(value: str) -> None:
+            raise RuntimeError("intel cache exploded")
+
+        monkeypatch.setattr(cache, "lookup_hash", _boom)
+        resp = client.post(
+            "/waf/upload-check", json={"hashes": [self.known]}, headers=auth()
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["degraded"] is True
+        assert body["verdicts"][0]["verdict"] == "unknown"
+        assert body["verdicts"][0]["source"] is None
 
 
 class TestLiveLearning:
