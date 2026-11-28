@@ -167,6 +167,28 @@ class TestUrlhausClient:
         assert client.sync_urls(min_interval=0) == 1
         assert client.sync_urls(min_interval=3600) == 0
 
+    def test_http_error_does_not_leak_the_auth_key(self, cache, tmp_path):
+        """A 401 must not put the key in the log via the exception message."""
+        from pillar.intel.fetch import FeedFetchError
+        from pillar.intel.urlhaus import UrlhausClient
+
+        secret = "test-token-not-a-real-credential-0000"
+
+        def handler(request):
+            return httpx.Response(401, text="unauthorized")
+
+        http = httpx.Client(transport=httpx.MockTransport(handler))
+        client = UrlhausClient(secret, cache, tmp_path / "feeds", http)
+        with pytest.raises(FeedFetchError) as caught:
+            client.sync_urls(min_interval=0)
+
+        message = str(caught.value)
+        assert secret not in message
+        assert "<redacted>" in message
+        # The original httpx error embeds the URL, so it must not stay chained
+        # in the traceback either.
+        assert caught.value.__suppress_context__ is True
+
 
 class TestMalwareBazaarBatchClient:
     def _client(self, cache, transport):

@@ -35,6 +35,7 @@ from pathlib import Path
 import httpx
 
 from pillar.intel.cache import Indicator, IntelCache
+from pillar.intel.fetch import get_scrubbed
 from pillar.logging_setup import get_logger
 
 log = get_logger(__name__)
@@ -74,8 +75,7 @@ class UrlhausClient:
             return 0
 
         log.info("URLhaus: fetching recent.csv")
-        resp = self._http.get(self._export_url())
-        resp.raise_for_status()
+        resp = get_scrubbed(self._http, self._export_url(), self._auth_key)
         payload = resp.content
         if len(payload) > MAX_PAYLOAD_BYTES:
             log.error("URLhaus: export exceeds the size cap, skipping")

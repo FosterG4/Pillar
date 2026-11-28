@@ -95,6 +95,26 @@ class TestMalwareBazaarClient:
         with pytest.raises(ValueError):
             MalwareBazaarClient("", cache)
 
+    def test_http_error_does_not_leak_the_auth_key(self, cache):
+        """A 403 must not put the key in the log via the exception message."""
+        from pillar.intel.fetch import FeedFetchError
+        from pillar.intel.malwarebazaar import MalwareBazaarClient
+
+        secret = "test-token-not-a-real-credential-0000"
+
+        def handler(request):
+            return httpx.Response(403, text="forbidden")
+
+        http = httpx.Client(transport=httpx.MockTransport(handler))
+        client = MalwareBazaarClient(secret, cache, http)
+        with pytest.raises(FeedFetchError) as caught:
+            client.sync_recent(min_interval=0)
+
+        message = str(caught.value)
+        assert secret not in message
+        assert "<redacted>" in message
+        assert caught.value.__suppress_context__ is True
+
     def test_parses_the_headerless_export(self, cache):
         """The real export has no header row and a space inside each quote."""
         body = (
