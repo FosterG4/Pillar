@@ -33,26 +33,60 @@ case "$1" in
         install -d -m 0750 -o root -g "$SVC_GROUP" "$CONF_DIR"
 
         # --- env file: seed on first install only, never clobber ---
+        # 0640 root:pillar, not 0600: the watcher and API run as the `pillar`
+        # user and must be able to read their own configuration. With 0600 the
+        # services die at start-up with "PermissionError: /etc/pillar/pillar.env".
         if [ ! -f "$ENV_FILE" ]; then
             if [ -f /usr/share/pillar/pillar.env.example ]; then
-                install -m 0600 -o root -g "$SVC_GROUP" \
+                install -m 0640 -o root -g "$SVC_GROUP" \
                     /usr/share/pillar/pillar.env.example "$ENV_FILE"
             else
-                install -m 0600 -o root -g "$SVC_GROUP" /dev/null "$ENV_FILE"
+                install -m 0640 -o root -g "$SVC_GROUP" /dev/null "$ENV_FILE"
             fi
         fi
         chown root:"$SVC_GROUP" "$ENV_FILE"
-        chmod 0600 "$ENV_FILE"
+        chmod 0640 "$ENV_FILE"
+
+        # Generate the API bearer token on first install. The API fails closed
+        # without one, so leaving it empty produces a crash-looping unit and a
+        # WHM page that can only say "agent unreachable". install.sh does this
+        # too; the package must agree with it.
+        #
+        # Normalise line endings first: an env file with CRLF gives every value
+        # a trailing carriage return, so a 43-character token is read back as
+        # 44 and never matches.
+        if grep -q "$(printf '\r')" "$ENV_FILE" 2>/dev/null; then
+            sed -i 's/\r$//' "$ENV_FILE"
+        fi
+        if ! grep -q '^PILLAR_API_TOKEN=.\+' "$ENV_FILE" 2>/dev/null; then
+            _tok=$(head -c 48 /dev/urandom | base64 | tr -d '\n=+/' | cut -c1-43)
+            if [ -n "$_tok" ]; then
+                if grep -q '^PILLAR_API_TOKEN=' "$ENV_FILE" 2>/dev/null; then
+                    sed -i "s|^PILLAR_API_TOKEN=.*|PILLAR_API_TOKEN=$_tok|" "$ENV_FILE"
+                else
+                    printf 'PILLAR_API_TOKEN=%s\n' "$_tok" >> "$ENV_FILE"
+                fi
+            fi
+        fi
+        chown root:"$SVC_GROUP" "$ENV_FILE" 2>/dev/null || true
+        chmod 0640 "$ENV_FILE" 2>/dev/null || true
 
         # --- venv + agent ---
         if [ -x /usr/bin/python3 ]; then
             if [ ! -x "$PREFIX/venv/bin/python" ]; then
                 /usr/bin/python3 -m venv "$PREFIX/venv" >/dev/null 2>&1 || true
             fi
+            # Extras cannot be appended to a bare path: pip parses
+            # "/usr/share/pillar/src[api,yara]" as a literal filename and the
+            # install fails. cd into the source and use ".[extras]".
+            # `hub` is included so pillar_common (the signed-bundle schema)
+            # imports out of the box.
             if [ -x "$PREFIX/venv/bin/pip" ] && [ -d /usr/share/pillar/src ]; then
-                "$PREFIX/venv/bin/pip" install --quiet --upgrade \
-                    "/usr/share/pillar/src[api,yara]" >/dev/null 2>&1 || \
-                    echo "pillar: warning: pip install failed; run: $PREFIX/venv/bin/pip install '/usr/share/pillar/src[api,yara]'" >&2
+                (
+                    cd /usr/share/pillar/src 2>/dev/null &&
+                    "$PREFIX/venv/bin/pip" install --quiet --upgrade '.[api,yara,hub]'
+                ) >/dev/null 2>&1 || \
+                    echo "pillar: warning: pip install failed; run: cd /usr/share/pillar/src && $PREFIX/venv/bin/pip install '.[api,yara,hub]'" >&2
             fi
         fi
 
@@ -65,10 +99,38 @@ case "$1" in
             # process that writes under /home; watch and api delegate to it.
             systemctl enable pillar-remediate.service >/dev/null 2>&1 || true
             systemctl enable pillar-watch.service >/dev/null 2>&1 || true
-            # pillar-api.service is not enabled here: the API refuses to start
-            # until PILLAR_API_TOKEN is set, and the env file is seeded empty.
-            # Enable it once the operator has generated the token.
+            # The API is enabled too now: the postinst generates
+            # PILLAR_API_TOKEN above, so it can actually start. Leaving it
+            # disabled produced a working agent with no WHM page.
+            systemctl enable pillar-api.service >/dev/null 2>&1 || true
+            systemctl try-restart pillar-remediate.service >/dev/null 2>&1 || true
         fi
+
+        # --- state directory ownership ---
+        # pillar-remediate.service runs as root and starts first (it owns the
+        # socket), so it creates $STATE_DIR/pillar.db as root. The watcher and
+        # API run as the unprivileged `pillar` user and cannot write a
+        # root-owned database -- "/findings and /intel return 503, intel cache
+        # unavailable". Everything in the state dir belongs to pillar:pillar
+        # except the socket, which stays root:pillar 0660 because it is the
+        # boundary to the privileged helper.
+        if [ -d "$STATE_DIR" ]; then
+            chown -R "$SVC_USER":"$SVC_GROUP" "$STATE_DIR" 2>/dev/null || true
+            chmod 0750 "$STATE_DIR" 2>/dev/null || true
+            # The findings database is shared by all three units: owned by the
+            # service user, group-writable so the root helper (Group=pillar,
+            # UMask=0002) and the unprivileged watcher can both write it.
+            find "$STATE_DIR" -maxdepth 1 -name '*.db' \
+                -exec chown "$SVC_USER":"$SVC_GROUP" {} + 2>/dev/null || true
+            find "$STATE_DIR" -maxdepth 1 -name '*.db' \
+                -exec chmod 0664 {} + 2>/dev/null || true
+            if [ -S "$STATE_DIR/remediate.sock" ]; then
+                chown root:"$SVC_GROUP" "$STATE_DIR/remediate.sock" 2>/dev/null || true
+                chmod 0660 "$STATE_DIR/remediate.sock" 2>/dev/null || true
+            fi
+        fi
+        chown -R root:"$SVC_GROUP" "$PREFIX/venv" 2>/dev/null || true
+        chmod -R g+rX "$PREFIX/venv" 2>/dev/null || true
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)
         ;;

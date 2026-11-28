@@ -12,10 +12,23 @@ machine-learning models, with in-process PHP request blocking.
 > mode on customer sites". Read [Known limitations](#known-limitations) before
 > enabling remediation.
 >
-> **Gate**: 981 tests (876 unit + 105 Docker integration), ruff clean, mypy clean
-> (41 files). Deploy suite 132/132. Verified end to end on **AlmaLinux 10.3 +
-> cPanel 11.138** (installs, uninstalls, purges clean) and **Debian 12**; the
-> installer is additionally exercised on AlmaLinux 8/9 and Ubuntu 22.04/24.04.
+> **Gate**: 1046 tests collected (941 unit + 105 Docker integration); 1029 passed,
+> 17 skipped. ruff clean, mypy clean (44 files). Deploy suite 133/133, WHM 24/24,
+> user-plugin 54/54, PHP sensor 37/37, phpt 11/11.
+>
+> **Three install paths are verified by installing and then asserting on the
+> running system**, not by reading the files:
+>
+> | Path | Host | Result |
+> |---|---|---|
+> | `install.sh` | AlmaLinux 10.3 + cPanel 11.138 | 25/25 |
+> | **RPM** (`pillar-0.1.0-1.el10.noarch.rpm`) | AlmaLinux 10.3 | 23/23 |
+> | **DEB** (`pillar_0.1.0-1_all.deb`) | **Ubuntu 24.04** | 24/24 |
+>
+> Each covers: API token generated, env file `0640`, `pillar_common` importable,
+> every unit enabled and active, `pillar.db` group-writable, socket
+> `root:pillar 0660`, every API route including the unauthenticated 401, and a
+> live scan that detects a synthetic webshell and persists the finding.
 > CloudLinux is RHEL-based and expected to behave like AlmaLinux, but has **not
 > been tested on a real CloudLinux host** — there are no public container images.
 
@@ -30,10 +43,11 @@ host or in a test.
 
 | Area | Limitation | Impact |
 |---|---|---|
-| **Cleaner** | `detect_injections()` returns the span the *heuristic* matched (`eval($_POST`), not the whole statement. Excising it leaves `["cmd"]);` — invalid PHP | **Active mode can leave a file broken while reporting `success=True`.** Use `--mode detect-only`, or quarantine rather than clean, until fixed |
-| **cPanel integration** | The PHP sensor and the C extension are built and tested standalone; they are **not wired into EasyApache 4** by `install.sh` | You must build `pillar_waf.so` per EA4 PHP version yourself (the installer prints the commands) |
+| **Cleaner** | `detect_injections()` returns the span the *heuristic* matched (`eval($_POST`), not the whole statement. Excising it leaves `["cmd"]);` — invalid PHP | **A repairable injection is quarantined instead of cleaned.** `clean_file()` refuses to write invalid PHP and the policy falls back to quarantine, so a site is never left broken — but it also never gets its file repaired in place. Use `--mode detect-only` if you do not want files moved at all |
+| **cPanel integration** | `cpanel/install-integration.sh` wires the WHM plugin, the user plugin, the hooks, the C extension and its rules file into EasyApache 4 automatically — but only for the EA4 PHP versions it finds installed | Adding a PHP version later requires re-running the integration script |
 | **Privilege split** | Verified on AlmaLinux + cPanel; the helper needs `SO_PEERCRED`/`AF_UNIX` | Linux only. Not available on Windows or on kernels without unix sockets |
-| **CloudLinux** | No real-host testing; only inferred from RHEL 8/9 compatibility | Treat as beta on CloudLinux |
+| **CloudLinux** | No real-host testing; only inferred from RHEL 8/9 compatibility. The RPM is the same one verified on AlmaLinux 10.3 | Treat as beta on CloudLinux |
+| **Rocky Linux** | No real-host testing | Treat as beta, though it uses the verified RPM |
 | **RPM/DEB** | `rpmbuild`/`dpkg-buildpackage` are exercised by the deploy suite as *spec/control files*, not as installed packages | Untested RPM/DEB installs on a clean host |
 | **Active mode** | No labelled corpus benchmark, no false-positive budget enforced in CI beyond the benign corpus test | Precision on real hosting traffic is unknown |
 
@@ -82,11 +96,21 @@ the target distros ship 3.9–3.12 and Debian/Ubuntu mark theirs
 
 | OS | Version | Python shipped by OS | Installer | Tested |
 |---|---|---|---|---|
-| AlmaLinux | 8, 9, 10 | 3.9 / 3.9 / 3.12 | ✅ bundled Python | ✅ containers; **10.3 + cPanel 11.138 real host** |
+| AlmaLinux | 8, 9, 10 | 3.9 / 3.9 / 3.12 | ✅ bundled Python | ✅ containers; **10.3 + cPanel 11.138 real host** — `install.sh` 25/25, **RPM installed 23/23** |
 | Rocky Linux | 8, 9 | 3.9 | ✅ bundled Python | ⚠️ not run (RHEL-compatible; expected identical to AlmaLinux) |
 | CloudLinux | 8, 9 | 3.9 | ✅ bundled Python | ⚠️ **not tested on a real host** (no public images) |
 | Debian | 12, 13 | 3.11 / 3.13 | ✅ bundled Python | ✅ container + real host (12) |
-| Ubuntu | 22.04, 24.04 | 3.10 / 3.12 | ✅ bundled Python | ✅ containers |
+| Ubuntu | 22.04, 24.04 | 3.10 / 3.12 | ✅ bundled Python | ✅ containers; **24.04 real host — DEB built and installed 24/24** |
+
+"Tested" above means the package was **built, installed and then exercised**,
+not that the files were read: token generated, env file `0640`, every unit
+present and `systemctl is-active`, `pillar.db` writable by the service user,
+socket `root:pillar 0660`, every API route (including the 401), and a live scan
+that detects a synthetic webshell and persists the finding.
+
+CloudLinux remains the one supported OS with **no real-host evidence**. It is
+RHEL 8/9-based like AlmaLinux and uses the same RPM, but that is inference, not
+a test result — treat it as beta there.
 
 Architectures: `x86_64` and `aarch64`.
 

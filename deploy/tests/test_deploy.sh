@@ -427,10 +427,14 @@ if [ -f "$SPEC" ]; then
     else
         fail "spec missing %config(noreplace)"
     fi
-    if grep -q '%attr(0600,root,pillar)' "$SPEC"; then
-        pass "spec sets 0600 root:pillar on the env file"
+    # 0640, not 0600: the watcher and API run as the `pillar` user and must be
+    # able to READ the env file. At 0600 the unit dies at start-up with
+    # "PermissionError: /etc/pillar/pillar.env", which took the API down on a
+    # real server. This assertion used to demand 0600 and so pinned the bug.
+    if grep -q '%attr(0640,root,pillar)' "$SPEC"; then
+        pass "spec sets 0640 root:pillar on the env file"
     else
-        fail "spec missing %attr(0600,root,pillar)"
+        fail "spec missing %attr(0640,root,pillar)"
     fi
     # Version must match pyproject.toml.
     PYPROJ="$DEPLOY_DIR/../pyproject.toml"

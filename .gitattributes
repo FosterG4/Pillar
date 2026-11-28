@@ -15,3 +15,22 @@
 *.service                   text eol=lf
 deploy/deb/debian/postinst  text eol=lf
 deploy/deb/debian/prerm     text eol=lf
+# Packaging metadata is parsed by rpmbuild / dpkg on Linux. A CRLF here makes
+# `rpmbuild` fail with "Bad exit status ... (%prep)" and bash report a stray
+# $'\r' command, which is easy to misread as a real spec error.
+*.spec                      text eol=lf
+deploy/deb/debian/control   text eol=lf
+deploy/deb/debian/rules     text eol=lf
+*.tmpl                      text eol=lf
+*.cgi                       text eol=lf
+*.pm                        text eol=lf
+*.pl                        text eol=lf
+# The installer copies this to /etc/pillar/pillar.env. With CRLF in it, every
+# value a script writes there picks up a trailing \r (the token became 44 chars
+# instead of 43 and the API refused to start).
+*.env.example               text eol=lf
+*.toml                      text eol=lf
+# Every file under debian/ is consumed by dpkg-buildpackage. A CRLF in
+# debian/rules makes make read "-f\r" as a bad flag, and the build dies with a
+# nonsense "make: : No such file or directory" instead of naming the real cause.
+deploy/deb/debian/*         text eol=lf

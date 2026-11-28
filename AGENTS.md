@@ -31,7 +31,7 @@ the Known gaps section.
 | 4A | WAF PHP sensor | ✅ done |
 | 4B | WAF C Zend extension | ✅ done |
 | 5 | REST API + cPanel/WHM plugins + hooks | ✅ done |
-| 6 | Packaging, docs, integration tests | ⚠️ systemd verified; RPM/DEB not installed-tested |
+| 6 | Packaging, docs, integration tests | ✅ RPM + DEB build, install and run verified |
 | 7 | ML detection (dual model) | ✅ done (no precision benchmark) |
 | 8 | Active-mode safety + privilege split (P0/P1 from review) | ✅ done |
 | 9 | WHM/cPanel integration, cleaner safety gate, hub client (H4/H5) | ✅ done |
@@ -40,10 +40,18 @@ the Known gaps section.
 anyone otherwise, the Known gaps list must be empty and the OS matrix in
 `README.md` must not contain a "not tested" row.
 
-**Gate: 1050 tests (927 unit + 105 integration), ruff clean, mypy clean (44 files).**
+**Gate: 1046 tests (941 unit + 105 integration); 1029 passed, 17 skipped.**
+ruff clean, mypy clean (44 files).
 Plus 37/37 PHP sensor cases and 11/11 phpt on PHP 8.1–8.4, 110 hook assertions,
-24 WHM, 54 user-plugin, 133 deploy (verified on AlmaLinux 10.3 + cPanel 11.138
-and on Debian 12).
+24 WHM, 54 user-plugin, 133 deploy.
+
+**Install paths verified end to end on real hosts, not just unit-tested:**
+`install.sh` on AlmaLinux 10.3 + cPanel 11.138 (25/25 checks), the **RPM** built
+and installed on AlmaLinux 10.3 (23/23), and the **DEB** built and installed on
+**Ubuntu 24.04** (24/24). Each run covers: token generated, env file `0640`,
+`pillar_common` importable, every unit present and active, `pillar.db`
+group-writable by the service user, socket `root:pillar 0660`, every API route,
+and a live scan that detects a synthetic webshell and persists the finding.
 
 Phase 8 fixed the three defects that made active mode *actively destructive*:
 quarantine ran before cleaning, so a repairable file was deleted from the web
@@ -87,6 +95,44 @@ Rules for future changes:
   and left a crash-loop with no socket.
 
 ### Known gaps
+
+**Packaging was declared done before it was ever installed.** Phase 6's spec and
+`debian/` directory were validated by reading them. Building and installing the
+actual packages found **eight** defects, every one of which produced an install
+that reported success while the agent could not work:
+
+1. `/etc/pillar/pillar.env` installed `0600 root:pillar`, so the watcher and API
+   could not read their own configuration and died with
+   `PermissionError: /etc/pillar/pillar.env`. Must be `0640`. The same bug was
+   in `install.sh`, the RPM spec, **and** the DEB postinst.
+2. The RPM `%post` ran `pip install /opt/pillar/lib/pillar[api,yara]` — a path
+   that does not exist (the tree installs to `/usr/lib/pillar`) **and** with
+   extras appended to a bare path, which pip parses as a filename. The failure
+   was redirected into `/dev/null`, so it was invisible.
+3. Neither package shipped `pillar_common/`, which `pyproject.toml` packages —
+   so `pip install` of the tree failed and hub mode could never work.
+4. `debian/pillar.service` was a copy of the watch unit, so the DEB shipped the
+   watcher under a name `postinst` never enabled: **the real-time watcher was
+   never installed on Ubuntu**, and nothing noticed because the API came up.
+5. The DEB postinst never enabled `pillar-api.service` and never generated
+   `PILLAR_API_TOKEN`, so the API crash-looped by design.
+6. `pillar-remediate.service` ran `Group=root`, so the root helper created
+   `/var/lib/pillar/pillar.db` as root and the unprivileged watcher could not
+   write it: `attempt to write a readonly database`, `/findings` and `/intel`
+   answered 503 while `/health` stayed green. SQLite also ignores the process
+   umask (creates 0644), so `UMask=0002` alone was not enough — `FindingsDB`
+   now sets the mode explicitly.
+7. `deploy/install.sh` wrote units to `/etc/systemd/system`, which **shadows**
+   `/usr/lib/systemd/system`. After a package upgrade the distro unit was
+   ignored and the stale copy kept running.
+8. The env template had CRLF in the working tree, so a generated token came out
+   44 characters instead of 43 and the API refused to start.
+
+The pattern worth remembering: **an installer can exit 0 and still be wrong.**
+Verify by installing, then asserting on the running system — token length,
+`stat` output, `systemctl is-active`, an authenticated API call, and a scan that
+persists a finding. `tests/test_packaging_regressions.py` pins all eight without
+needing a server.
 
 **WAF: extension and sensor share function names by design.** The C extension
 and the PHP sensor define the *same* functions (`pillar_waf_inspect`,

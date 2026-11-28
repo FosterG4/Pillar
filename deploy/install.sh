@@ -373,6 +373,13 @@ if [ ! -f "$ENV_FILE" ]; then
         run install -m 0640 /dev/null "$ENV_FILE"
     fi
 fi
+# Normalise line endings. A CRLF env file gives every value a trailing
+# carriage return, so a 43-character token is read back as 44 and the API
+# refuses to start because it never matches. This bit us on a real server.
+if [ -f "$ENV_FILE" ] && grep -q "$(printf '\r')" "$ENV_FILE" 2>/dev/null; then
+    run sed -i 's/\r$//' "$ENV_FILE"
+    ok "normalised CRLF line endings in $ENV_FILE"
+fi
 if [ "$DRY_RUN" -eq 1 ]; then
     printf '  [dry-run] ensure PILLAR_API_TOKEN is set in %s\n' "$ENV_FILE"
     API_TOKEN_SET=1
@@ -417,6 +424,17 @@ say "installing systemd units"
 for unit in pillar-intel.service pillar-intel.timer pillar-api.service \
             pillar-remediate.service pillar-watch.service pillar.target; do
     if [ -f "$SCRIPT_DIR/systemd/$unit" ]; then
+        # Remove any copy a PACKAGE owns first. /etc/systemd/system shadows
+        # /usr/lib/systemd/system, so leaving one here means `dnf upgrade
+        # pillar` writes a new unit to /usr/lib that systemd then ignores --
+        # the service keeps running the old directives. That is exactly how a
+        # Group=root unit kept shadowing a Group=pillar one and the findings
+        # database stayed root-owned on a test server.
+        if [ -f "/usr/lib/systemd/system/$unit" ]; then
+            run rm -f "$SYSTEMD_DIR/$unit"
+            ok "$unit is owned by the package; not overriding it"
+            continue
+        fi
         run install -m 0644 -o root -g root "$SCRIPT_DIR/systemd/$unit" "$SYSTEMD_DIR/$unit"
     else
         warn "missing unit file: systemd/$unit"

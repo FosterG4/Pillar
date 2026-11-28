@@ -14,7 +14,17 @@ Type=simple
 # four structured operations over a unix socket, each path-checked against the
 # remediation roots. Everything else stays unprivileged.
 User=root
-Group=root
+# Group=pillar, not root: this unit is the FIRST to touch /var/lib/pillar (it
+# creates the socket and the findings database), and the watcher and API run as
+# the unprivileged `pillar` user. If the helper's files land as root:root the
+# other two cannot write them and the server breaks in a way that looks
+# unrelated: pillar-watch crash-loops with "attempt to write a readonly
+# database", and /findings and /intel answer 503 while /health stays green.
+# With the pillar group plus UMask=0002 below, files the helper creates are
+# root:pillar and group-writable, so all three units can share them. Found by
+# installing the RPM on a clean server.
+Group=pillar
+UMask=0002
 EnvironmentFile=-/etc/pillar/pillar.env
 WorkingDirectory=/var/lib/pillar
 ExecStart=/opt/pillar/venv/bin/pillar remediate-serve

@@ -8,13 +8,16 @@
 #   cp -a deploy/deb/debian <repo>/debian
 #   cd <repo> && dpkg-buildpackage -us -uc -b
 #
-# debian/pillar.service is a COPY of deploy/systemd/pillar-watch.service so that
-# dh_installsystemd picks it up under the package name. The remaining units are
-# listed here explicitly; keep them in sync with deploy/systemd/.
+# debian/pillar.service used to be a COPY of deploy/systemd/pillar-watch.service
+# so that dh_installsystemd would pick it up under the package name. The effect
+# was that the package shipped the watcher as `pillar.service` while postinst
+# enabled `pillar-watch.service`, a unit that did not exist -- so on Ubuntu the
+# real-time watcher was never installed, and nothing noticed because the API and
+# the privileged helper both came up fine. Ship the real unit name, exactly as
+# the RPM does; postinst does the enabling.
 #
-# Paths are relative to the source tree root (the directory containing
-# pyproject.toml), which is what `dpkg-buildpackage` uses as its build root.
-
+# Keep this list in sync with deploy/systemd/.
+deploy/systemd/pillar-watch.service     lib/systemd/system/
 deploy/systemd/pillar-intel.service     lib/systemd/system/
 deploy/systemd/pillar-intel.timer       lib/systemd/system/
 deploy/systemd/pillar-api.service       lib/systemd/system/
@@ -27,5 +30,9 @@ deploy/tmpfiles/pillar.conf           usr/lib/tmpfiles.d/
 deploy/config/pillar.env.example      usr/share/pillar/
 
 pillar                                usr/share/pillar/src/
+# pillar_common holds the frozen signed-bundle schema shared with the hub.
+# pyproject.toml packages it, so omitting it makes `pip install` of the tree
+# fail from a .deb install (and hub mode unusable).
+pillar_common                         usr/share/pillar/src/
 pyproject.toml                        usr/share/pillar/src/
 README.md                             usr/share/pillar/src/

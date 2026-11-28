@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -52,9 +53,38 @@ class FindingsDB:
     def __init__(self, db_path: Path) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path)
+        # The findings database is shared by three units with different
+        # credentials: pillar-remediate runs as root (Group=pillar), and
+        # pillar-watch / pillar-api run as the unprivileged `pillar` user.
+        # SQLite creates the file 0644 regardless of the process umask, so
+        # whichever process opens it first decides whether the others can
+        # write. If the root helper wins, the watcher crash-loops with
+        # "attempt to write a readonly database" and /findings answers 503
+        # while /health stays green. Make the mode explicit and group-writable
+        # so it does not matter who created it.
+        self._ensure_shared_permissions(db_path)
         self._conn.executescript(_SCHEMA)
         self._migrate()
         self._conn.commit()
+
+    @staticmethod
+    def _ensure_shared_permissions(db_path: Path) -> None:
+        """Make the database group-readable and group-writable where possible.
+
+        Best effort by design: on a single-user development install the file is
+        owned by that user and this is a no-op. On a server it is what lets the
+        privileged helper and the unprivileged services share one database.
+        """
+        chmod = getattr(os, "chmod", None)
+        if chmod is None:  # pragma: no cover - Windows
+            return
+        try:
+            chmod(db_path, 0o664)
+        except OSError:
+            # Not the owner: another unit created it. The postinst/installer is
+            # responsible for the initial ownership; a failure here must never
+            # stop the scanner from opening its own database.
+            pass
 
     #: Columns added after the first release. ``CREATE TABLE IF NOT EXISTS``
     #: does not alter an existing table, so a database created by an earlier
