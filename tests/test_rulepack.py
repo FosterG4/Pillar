@@ -509,7 +509,15 @@ def test_extended_match_carries_its_origin(tmp_path: Path) -> None:
 
 
 def test_core_wins_when_both_tiers_match(tmp_path: Path) -> None:
-    """A core hit must not be downgraded because an extended rule also fired."""
+    """A core hit must not be downgraded because an extended rule also fired.
+
+    The provenance fields must come from the **same match that decided the
+    tier**. Reporting ``tier=core`` next to ``source=ext-src`` (an extended
+    source) is worse than no attribution: an operator reads ``rule_source`` to
+    judge whether to trust the finding, and a mismatched pair says the opposite
+    of the truth. Both sources match the same marker here, so whichever order
+    YARA reports them in, the pair has to agree.
+    """
     archive = fx.build_tarball(
         [
             fx.SourceSpec(
@@ -531,6 +539,13 @@ def test_core_wins_when_both_tiers_match(tmp_path: Path) -> None:
     result = _scanner(rules_dir).scan_file(target)
     assert result.rule_tier == "core"
     assert {"Core_Both", "Ext_Both"} <= set(result.yara_rules)
+    # The provenance describes the core match, not whichever was seen first.
+    assert result.rule_source == "core-src", (
+        "a core-tier verdict must be attributed to the core source; "
+        f"got {result.rule_source!r} with tier {result.rule_tier!r}"
+    )
+    # The licence must be the core source's, matching the source above.
+    assert result.rule_license == "TEST-1.0"
 
 
 def test_builtin_match_has_no_source(tmp_path: Path) -> None:

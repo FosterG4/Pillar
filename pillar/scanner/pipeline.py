@@ -59,6 +59,7 @@ from pillar.scanner import heuristics as heuristics_module
 from pillar.scanner.hashes import HashLookup
 from pillar.scanner.heuristics import HeuristicHit, HeuristicReport
 from pillar.scanner.heuristics import scan_file as heuristic_scan_file
+from pillar.scanner.rulepack import BUILTIN_ORIGIN, RuleOrigin
 from pillar.scanner.yara_engine import YaraEngine
 
 log = get_logger(__name__)
@@ -265,18 +266,24 @@ class Scanner:
             allow_external = self._yara.scan_allowed(path)
             # ``core`` wins over ``extended`` when both fire on one file: the
             # cautious tier must not downgrade a rule the hub proved safe.
+            #
+            # The provenance fields are filled from the **same match** that
+            # decided the tier, not from the first one seen. Attributing a
+            # ``core`` verdict to an ``extended`` source (and vice versa) is worse
+            # than no attribution: an operator reads ``rule_source`` to decide
+            # whether to trust the finding, and a mismatched pair says the
+            # opposite of the truth. ``best_origin`` tracks the winner; if two
+            # matches tie on tier the first is kept, so the label is stable.
             best_tier: str | None = None
+            best_origin: RuleOrigin | None = None
             for m in self._yara.scan_file_for_type(path, allow_external=allow_external):
                 result.yara_rules.append(m.rule)
                 origin = self._yara.origin_for_namespace(m.namespace)
-                if result.rule_source is None and origin.source is not None:
-                    result.rule_source = origin.source
-                    result.rule_license = origin.license
-                    result.rule_attribution = origin.attribution
                 if origin.tier == "core":
-                    best_tier = "core"
+                    if best_tier != "core":
+                        best_tier, best_origin = "core", origin
                 elif best_tier is None:
-                    best_tier = "extended"
+                    best_tier, best_origin = "extended", origin
                 detail = f"YARA rule {m.rule}"
                 if origin.source is not None:
                     detail += f" (source {origin.source}, tier {origin.tier}"
@@ -286,6 +293,10 @@ class Scanner:
                 result.reasons.append(detail)
             if result.yara_rules:
                 result.rule_tier = best_tier or "core"
+                winning = best_origin or BUILTIN_ORIGIN
+                result.rule_source = winning.source
+                result.rule_license = winning.license
+                result.rule_attribution = winning.attribution
                 strong_evidence = True
 
         # 3. heuristics: aggregated, never strong on their own.
